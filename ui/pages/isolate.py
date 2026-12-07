@@ -23,6 +23,7 @@ from ui.common import (
     rename_run_title,
     run_output_dir,
     save_upload,
+    upload_type_extensions,
 )
 from ui.desktop_export import (
     EXPORT_FORMAT_LABELS,
@@ -2927,7 +2928,7 @@ def _render_separation_controls() -> dict:
         with st.container(key="isolate_source_entry"):
             uploaded_raw = st.file_uploader(
                 "Upload audio or video",
-                type=_HOME_UPLOAD_TYPES,
+                type=upload_type_extensions(_HOME_UPLOAD_TYPES),
                 accept_multiple_files=True,
                 help="MP3, WAV, FLAC, M4A, MP4, MOV, WEBM, or MKV. Video audio is extracted on this computer. Several files are queued one at a time.",
                 key=f"isolate_upload_{st.session_state.get('isolate_upload_key', 0)}",

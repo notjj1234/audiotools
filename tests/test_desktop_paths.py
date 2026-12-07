@@ -41,6 +41,58 @@ def test_audio_upload_types_include_audio_shortcut_and_extensions():
     assert any(t.startswith("audio/") for t in types)
 
 
+def test_audio_upload_caption_is_short_and_has_no_mime():
+    assert common.AUDIO_UPLOAD_CAPTION == "MP3, WAV, FLAC, M4A"
+    assert "audio/" not in common.AUDIO_UPLOAD_CAPTION
+    assert common.upload_type_caption(common.AUDIO_UPLOAD_TYPES) == "MP3, WAV, FLAC, M4A"
+
+
+def test_upload_type_extensions_are_extension_only():
+    assert common.upload_type_extensions(common.AUDIO_UPLOAD_TYPES) == [
+        "mp3",
+        "wav",
+        "flac",
+        "m4a",
+    ]
+    assert all("/" not in ext for ext in common.upload_type_extensions(common.AUDIO_UPLOAD_TYPES))
+
+
+def test_upload_type_helpers_cover_video_types():
+    types = [
+        *common.AUDIO_UPLOAD_TYPES,
+        "video/mp4",
+        "video/quicktime",
+        "video/webm",
+        "video/x-matroska",
+        ".mp4",
+        ".mov",
+        ".webm",
+        ".mkv",
+    ]
+    assert common.upload_type_caption(types) == "MP3, WAV, FLAC, M4A, MP4, MOV, WEBM, MKV"
+    assert common.upload_type_extensions(types) == [
+        "mp3",
+        "wav",
+        "flac",
+        "m4a",
+        "mp4",
+        "mov",
+        "webm",
+        "mkv",
+    ]
+
+
+def test_upload_pages_do_not_pass_raw_mime_lists_to_file_uploader():
+    """Streamlit prints the uploader's type= list under the button (#72)."""
+    root = Path(__file__).resolve().parents[1]
+    isolate = (root / "ui" / "pages" / "isolate.py").read_text(encoding="utf-8")
+    tab_pdf = (root / "ui" / "pages" / "tab_pdf.py").read_text(encoding="utf-8")
+    assert "type=AUDIO_UPLOAD_TYPES" not in tab_pdf
+    assert "type=_HOME_UPLOAD_TYPES" not in isolate
+    assert "upload_type_extensions(AUDIO_UPLOAD_TYPES)" in tab_pdf
+    assert "upload_type_extensions(_HOME_UPLOAD_TYPES)" in isolate
+
+
 def test_run_demucs_subprocess_when_not_frozen(monkeypatch):
     if hasattr(sys, "frozen"):
         monkeypatch.delattr(sys, "frozen")

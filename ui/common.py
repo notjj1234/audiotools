@@ -53,6 +53,60 @@ AUDIO_UPLOAD_TYPES: list[str] = [
     ".m4a",
 ]
 
+# Short labels for the MIME/extension entries above, in display order.
+# Streamlit prints an uploader's ``type=`` list under the button, so the
+# raw MIME strings must never reach it: pass upload_type_extensions(...)
+# to the uploader instead and show upload_type_caption(...) next to it.
+_UPLOAD_TYPE_LABELS: dict[str, str] = {
+    "audio/mpeg": "MP3",
+    ".mp3": "MP3",
+    "audio/wav": "WAV",
+    "audio/x-wav": "WAV",
+    "audio/wave": "WAV",
+    ".wav": "WAV",
+    "audio/flac": "FLAC",
+    "audio/x-flac": "FLAC",
+    ".flac": "FLAC",
+    "audio/mp4": "M4A",
+    "audio/x-m4a": "M4A",
+    "audio/m4a": "M4A",
+    ".m4a": "M4A",
+    "video/mp4": "MP4",
+    ".mp4": "MP4",
+    "video/quicktime": "MOV",
+    ".mov": "MOV",
+    "video/webm": "WEBM",
+    ".webm": "WEBM",
+    "video/x-matroska": "MKV",
+    ".mkv": "MKV",
+}
+_UPLOAD_TYPE_ORDER = ["MP3", "WAV", "FLAC", "M4A", "MP4", "MOV", "WEBM", "MKV"]
+
+
+def upload_type_caption(types: list[str]) -> str:
+    """Short human label for an upload type list, e.g. "MP3, WAV, FLAC, M4A".
+
+    The ``audio`` shortcut and any entry without a known label are skipped.
+    """
+    seen = {label for label in (_UPLOAD_TYPE_LABELS.get(t) for t in types) if label}
+    return ", ".join(label for label in _UPLOAD_TYPE_ORDER if label in seen)
+
+
+def upload_type_extensions(types: list[str]) -> list[str]:
+    """Extension-only form of an upload type list, for ``st.file_uploader(type=)``.
+
+    Streamlit prints the ``type=`` list under the button, so passing the
+    MIME entries shows raw strings like ``audio/mpeg``. Extensions alone
+    still let the OS/native picker filter by format (the desktop launcher
+    also forces an audio/video filter on its file dialogs), and the full
+    MIME list stays in AUDIO_UPLOAD_TYPES for anything that needs it.
+    """
+    return [t[1:] for t in types if t.startswith(".")]
+
+
+# Short display label for the shared audio upload list.
+AUDIO_UPLOAD_CAPTION = upload_type_caption(AUDIO_UPLOAD_TYPES)
+
 
 def ensure_src_path() -> None:
     if str(_SRC) not in sys.path:
