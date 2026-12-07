@@ -17,6 +17,7 @@ from ui.common import (
     max_upload_caption,
     run_output_dir,
     save_upload,
+    upload_type_extensions,
     write_run_metadata,
 )
 
@@ -303,7 +304,7 @@ def main() -> None:
 
         uploaded = st.file_uploader(
             "Upload MP3 / WAV / FLAC / M4A",
-            type=AUDIO_UPLOAD_TYPES,
+            type=upload_type_extensions(AUDIO_UPLOAD_TYPES),
         )
         st.caption(f"{max_upload_caption()} Files are processed locally.")
         using_carry_over = bool(
