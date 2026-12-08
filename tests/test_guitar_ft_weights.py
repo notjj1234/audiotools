@@ -179,3 +179,22 @@ def test_guitar_ft_stays_opt_in_until_listen_pass():
     assert "Use stock Meta 6s weights" not in source
     assert 'key="isolate_two_pass"' in source
     assert "Two-pass guitar isolation (experimental)" in source
+
+
+def test_only_the_licensed_guitar_finetune_is_vendored():
+    from audio_to_tab.separate import (
+        GUITAR_FT_FILENAME,
+        GUITAR_FT_SHA256,
+        SUPPORTED_GUITAR_CHECKPOINTS,
+    )
+
+    assert SUPPORTED_GUITAR_CHECKPOINTS == frozenset({"htdemucs_6s_guitar_ft"})
+    assert GUITAR_FT_FILENAME == "guitar_htdemucs_6s.pt"
+    assert GUITAR_FT_SHA256 == (
+        "4fde369e41582ba5c2759b6ab926a44af467c64d4566bf914374ab267b19260e"
+    )
+    banned = ("drypaint", "listra92", "mvsep", "guitarduets", "moises.ai")
+    root = Path("src/audio_to_tab")
+    blob = "\n".join(p.read_text(encoding="utf-8") for p in root.glob("*.py")).lower()
+    for name in banned:
+        assert name not in blob
