@@ -193,7 +193,16 @@ def test_only_the_licensed_guitar_finetune_is_vendored():
     assert GUITAR_FT_SHA256 == (
         "4fde369e41582ba5c2759b6ab926a44af467c64d4566bf914374ab267b19260e"
     )
-    banned = ("drypaint", "listra92", "mvsep", "guitarduets", "moises.ai")
+    # "mvsep" alone matches the existing stage-1 note "MVSep: BS-RoFormer-SW".
+    # Ban the lead/rhythm files and the MVSEP site, not that stage-1 name.
+    banned = (
+        "drypaint",
+        "listra92",
+        "guitarduets",
+        "moises.ai",
+        "demucs4_lead_rhythm",
+        "mvsep.com",
+    )
     root = Path("src/audio_to_tab")
     blob = "\n".join(p.read_text(encoding="utf-8") for p in root.glob("*.py")).lower()
     for name in banned:
