@@ -2114,6 +2114,8 @@ def _render_engine_panel(
                 "cached under TORCH_HOME/checkpoints). Falls back to stock if download "
                 "or load fails. Piano/synth and bass can still bleed into guitar. "
                 "Meta Demucs weights are provided for scientific/research use."
+                " This does not split lead and rhythm. The published gain versus "
+                "stock is about +0.31 dB SDR on one guitar stem."
             ),
             key="isolate_guitar_ft",
             **persist,

@@ -527,7 +527,7 @@ export function IsolatePage() {
                       Tries to split the guitar into Lead and Rhythm by when each part plays and
                       where it sits in the mix. Whenever two parts are found you get Lead and
                       Rhythm (if it isn't sure which is the lead, the labels are a best guess).
-                      Only a single guitar part stays one Guitar track, with a note saying why.
+                      Only a single guitar part stays one Guitar track, with a note saying why.{" Two guitars playing together in the center stay one Guitar track. A high-versus-low cut is not labeled Lead and Rhythm."}
                     </span>
                   </label>
                 ) : null}

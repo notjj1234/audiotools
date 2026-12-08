@@ -779,6 +779,21 @@ def test_isolate_job_spec_carries_pro_engine_fields_into_config_kwargs():
     assert mapped["metronome_sound"] == "wood"
 
 
+def test_lead_rhythm_and_guitar_focused_help_do_not_overclaim_the_split():
+    """Checkbox help must not promise a split the engines do not make."""
+    from ui.isolate_state import LEAD_RHYTHM_TOGGLE_HELP
+
+    assert "stay one Guitar track" in LEAD_RHYTHM_TOGGLE_HELP
+    assert "high-versus-low cut" in LEAD_RHYTHM_TOGGLE_HELP
+
+    page = Path(__file__).resolve().parents[1] / "ui" / "pages" / "isolate.py"
+    source = page.read_text(encoding="utf-8")
+    guitar_focused = source.split("Use guitar-focused Demucs weights (experimental)", 1)[1]
+    guitar_focused = guitar_focused.split("Hi-Fi (fine-tuned Demucs)", 1)[0]
+    assert "does not split lead and rhythm" in guitar_focused
+    assert "+0.31 dB" in guitar_focused
+
+
 def test_isolate_headings_disable_anchors_and_tiles_use_fragment_rerun():
     """Permalink chain-links scroll the page; help= + fragment-scope replace that."""
     page = Path(__file__).resolve().parents[1] / "ui" / "pages" / "isolate.py"

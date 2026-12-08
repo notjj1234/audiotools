@@ -2678,6 +2678,8 @@ LEAD_RHYTHM_TOGGLE_HELP = (
     "get Lead and Rhythm; if it isn't sure which is the lead, the labels are a best "
     "guess and the mixer has a Swap button. Only a single guitar part stays one "
     "Guitar track, and the mixer says why."
+    " Two guitars playing together in the center stay one Guitar track."
+    " A high-versus-low cut is not labeled Lead and Rhythm."
 )
 
 
