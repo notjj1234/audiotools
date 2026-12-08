@@ -130,6 +130,17 @@ RoFormer guitar needs `bs-roformer-infer` in the same venv. guitar-ft on Tab PDF
 
 ## Stage 2 — Lead / Rhythm post-process
 
+### Comfort test before any new split
+
+Listen. Do not chase an SDR number. Four clips, rights-cleared, local only (do not commit the audio). `allow_repetition_emit` stays false until a person appends a dated note to [RESULTS.md](RESULTS.md) (local-only, gitignored).
+
+1. Hard-panned lead and rhythm. Pass if Lead and Rhythm are easier to practice against than the single Guitar track, and Swap fixes a wrong label.
+2. One guitar: chords, then a solo while the vocal drops out, then chords. Pass if the solo lands in Lead and the chords stay in Rhythm, within about a second of the change.
+3. A looping riff under a line that keeps changing, heard only with `ATT_LR_ALLOW_REPETITION=1` on a local run. Pass if the loop and the line are easier to practice than the unsplit stem and neither stem is mostly clicks. Fail, and leave the flag off, if the split breaks the rhythm.
+4. Two similar guitars, both near the center, both playing. Pass only if the app keeps one Guitar track and shows the centered-guitar sentence (“Both guitars are in the center and playing at the same time.”). A split on this clip is a failure.
+
+A pass on clip 3 does not allow clip 4 to split. `+0.31 dB` on the guitar finetune is a single-stem comparison, not a lead-versus-rhythm result.
+
 ### Binary pass (challenger vs current DSP)
 
 Listeners can tell lead from rhythm on:
