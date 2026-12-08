@@ -33,7 +33,7 @@ const FALLBACK_TEXT: Record<string, string> = {
   too_short: "The guitar part is too short to tell lead from rhythm, so it was kept as one Guitar track.",
   one_part: "Only one guitar part was found, so it was kept as one Guitar track.",
   overlap:
-    "The guitar parts play together in the same place in the mix, so they couldn't be pulled apart cleanly. Kept as one Guitar track.",
+    "Both guitars are in the center and playing at the same time. Splitting them would add clicks, dropouts, and musical noise, which is worse for practice than still hearing the other part. This stays one Guitar track.",
   unclear_roles:
     "Two guitar parts were found, but it wasn't clear which one is the lead, so they were kept together as one Guitar track.",
   split: "Split into Lead and Rhythm.",

@@ -36,7 +36,9 @@ describe("splitNotice", () => {
   });
 
   it("maps older results without a reason code", () => {
-    expect(splitNotice({ outcome: "ambiguous", method: "midside" })?.text).toContain("one Guitar track");
+    expect(splitNotice({ outcome: "ambiguous", method: "midside" })?.text).toBe(
+      "Both guitars are in the center and playing at the same time. Splitting them would add clicks, dropouts, and musical noise, which is worse for practice than still hearing the other part. This stays one Guitar track.",
+    );
     expect(splitNotice({ outcome: "lead_rhythm", method: "register", forced_emit: true })?.level).toBe("warning");
   });
 });

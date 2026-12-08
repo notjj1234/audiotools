@@ -732,6 +732,17 @@ def test_user_message_for_every_code():
     assert "best guess" in user_message_for("split_low_confidence", method="register")
 
 
+def test_overlap_message_says_why_it_stays_one_track():
+    from audio_to_tab.lead_rhythm import user_message_for
+
+    text = user_message_for("overlap")
+    assert text == (
+        "Both guitars are in the center and playing at the same time. "
+        "Splitting them would add clicks, dropouts, and musical noise, which is "
+        "worse for practice than still hearing the other part. This stays one Guitar track."
+    )
+
+
 # --- Desktop wiring (LR-3 / LR-4 / FB-1) ------------------------------------------
 
 

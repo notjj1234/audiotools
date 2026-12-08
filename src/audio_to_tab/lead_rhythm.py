@@ -324,8 +324,9 @@ def user_message_for(
         )
     if reason_code == "overlap":
         return (
-            "The guitar parts play together in the same place in the mix, so they "
-            "couldn't be pulled apart cleanly. Kept as one Guitar track."
+            "Both guitars are in the center and playing at the same time. "
+            "Splitting them would add clicks, dropouts, and musical noise, which is "
+            "worse for practice than still hearing the other part. This stays one Guitar track."
         )
     phrase = _METHOD_PHRASE.get(str(method), "the guitar's playing style")
     simultaneous = (features or {}).get("simultaneous_method")
