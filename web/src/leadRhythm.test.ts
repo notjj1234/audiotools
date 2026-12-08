@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { hasLeadRhythm, splitNotice, visibleStemIds } from "./leadRhythm";
 
@@ -42,6 +44,12 @@ describe("splitNotice", () => {
       "A high-versus-low cut was not used as Lead and Rhythm, so this stays one Guitar track.",
     );
     expect(n?.text.includes("Split into Lead")).toBe(false);
+  });
+
+  it("pins the Isolate page hint that a high-versus-low cut stays one Guitar track", () => {
+    const page = readFileSync(resolve(process.cwd(), "src/pages/IsolatePage.tsx"), "utf-8");
+    expect(page).toContain("stay one Guitar track");
+    expect(page).toContain("high-versus-low cut");
   });
 
   it("maps older results without a reason code", () => {

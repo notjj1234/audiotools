@@ -203,7 +203,9 @@ def test_only_the_licensed_guitar_finetune_is_vendored():
         "demucs4_lead_rhythm",
         "mvsep.com",
     )
-    root = Path("src/audio_to_tab")
-    blob = "\n".join(p.read_text(encoding="utf-8") for p in root.glob("*.py")).lower()
+    root = Path(__file__).parents[1] / "src" / "audio_to_tab"
+    sources = list(root.glob("*.py"))
+    assert sources, f"no Python sources under {root}"
+    blob = "\n".join(p.read_text(encoding="utf-8") for p in sources).lower()
     for name in banned:
         assert name not in blob

@@ -143,6 +143,8 @@ A pass on clip 3 does not allow clip 4 to split. `+0.31 dB` on the guitar finetu
 
 ### Binary pass (challenger vs current DSP)
 
+A high-versus-low register emit is no longer a current result, and the comfort test above is the rule for this work.
+
 Listeners can tell lead from rhythm on:
 
 1. a **hard-panned** two-guitar clip, **and**
