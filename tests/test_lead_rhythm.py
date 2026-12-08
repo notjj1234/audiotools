@@ -893,3 +893,119 @@ def test_guitar_weights_fallback_diagnostics(tmp_path: Path):
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["fallback"] is True and data["used"] == "htdemucs_6s"
     assert "standard" in data["user_message"]
+
+
+# --- Gated repetition (off unless ATT_LR_ALLOW_REPETITION / the threshold flag) ---
+
+_LOOP_PERIOD_SEC = 0.5
+_LOOP_COPIES = 8
+
+
+def _repeating_loop_plus_chirp(sr: int = 44100) -> np.ndarray:
+    """Eight copies of a 0.5 s tone burst, plus a slow chirp in another band.
+
+    The burst fills a bit over half of each 0.5 s copy and then rests, so the
+    loop has one clear period. The chirp stays well above that tone.
+    """
+    n = int(sr * _LOOP_PERIOD_SEC * _LOOP_COPIES)
+    t = np.arange(n) / sr
+    loop = np.zeros(n, dtype=np.float64)
+    burst = int(sr * _LOOP_PERIOD_SEC * 0.55)
+    fade = max(1, int(sr * 0.008))
+    env = np.ones(burst)
+    ramp = np.linspace(0.0, 1.0, fade)
+    env[:fade] = ramp
+    env[-fade:] = ramp[::-1]
+    tone = env * np.sin(2 * np.pi * 330.0 * np.arange(burst) / sr)
+    for i in range(_LOOP_COPIES):
+        start = int(round(i * _LOOP_PERIOD_SEC * sr))
+        end = min(start + burst, n)
+        loop[start:end] = tone[: end - start]
+    dur = n / sr
+    f0, f1 = 2000.0, 3800.0
+    phase = 2 * np.pi * (f0 * t + (f1 - f0) * (t**2) / (2.0 * dur))
+    chirp = 0.30 * np.sin(phase)
+    mono = loop + chirp
+    peak = float(np.max(np.abs(mono)))
+    return (0.8 * mono / max(peak, 1e-8)).astype(np.float32)
+
+
+def _norm_autocorr_at(x: np.ndarray, sr: int, lag_sec: float) -> float:
+    x = np.asarray(x, dtype=np.float64)
+    x = x - float(np.mean(x))
+    lag = int(round(lag_sec * sr))
+    if lag <= 0 or lag >= len(x):
+        return 0.0
+    a = x[:-lag]
+    b = x[lag:]
+    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+
+
+def test_repetition_stays_off_for_the_product_checkbox(tmp_path: Path):
+    """prefer_split is the product checkbox. It must not turn the repetition mask on."""
+    sr = 44100
+    mono = _repeating_loop_plus_chirp(sr)
+    guitar = tmp_path / "guitar.wav"
+    _write_stereo(guitar, mono, mono, sr)
+    extra, _diag = split_lead_rhythm_guitar(
+        guitar, tmp_path / "out", use_basic_pitch=False, emit_mode="prefer_split"
+    )
+    assert "lead_guitar" not in extra
+
+
+def test_repetition_splits_a_loop_under_a_changing_line(tmp_path: Path):
+    sr = 44100
+    mono = _repeating_loop_plus_chirp(sr)
+    guitar = tmp_path / "guitar.wav"
+    _write_stereo(guitar, mono, mono, sr)
+    extra, diag = split_lead_rhythm_guitar(
+        guitar,
+        tmp_path / "out",
+        use_basic_pitch=False,
+        thresholds=LeadRhythmThresholds(allow_repetition_emit=True),
+    )
+    assert diag.method == "repetition"
+    assert "lead_guitar" in extra and "rhythm_guitar" in extra
+    lead, _ = sf.read(str(extra["lead_guitar"]))
+    rhythm, _ = sf.read(str(extra["rhythm_guitar"]))
+    src, _ = sf.read(str(guitar))
+    assert np.max(np.abs(lead + rhythm - src)) < 2e-3
+    rhythm_ac = _norm_autocorr_at(rhythm.mean(axis=1), sr, _LOOP_PERIOD_SEC)
+    lead_ac = _norm_autocorr_at(lead.mean(axis=1), sr, _LOOP_PERIOD_SEC)
+    assert rhythm_ac > lead_ac
+
+
+def test_repetition_refuses_two_changing_centered_tones(tmp_path: Path):
+    sr = 44100
+    t = np.linspace(0, 4.0, int(sr * 4.0), endpoint=False)
+    mono = (0.4 * np.sin(2 * np.pi * 220 * t) + 0.4 * np.sin(2 * np.pi * 440 * t)).astype(
+        np.float32
+    )
+    guitar = tmp_path / "guitar.wav"
+    _write_stereo(guitar, mono, mono, sr)
+    extra, diag = split_lead_rhythm_guitar(
+        guitar,
+        tmp_path / "out",
+        use_basic_pitch=False,
+        thresholds=LeadRhythmThresholds(allow_repetition_emit=True),
+    )
+    assert "lead_guitar" not in extra
+    assert diag.reason_code != "split"
+
+
+def test_hard_pan_still_beats_repetition(tmp_path: Path):
+    """Left sine vs right sine: a spatial split that passed is not replaced."""
+    sr = 44100
+    t = np.linspace(0, 1.5, int(sr * 1.5), endpoint=False)
+    left = np.sin(2 * np.pi * 220 * t)
+    right = np.sin(2 * np.pi * 880 * t)
+    guitar = tmp_path / "guitar.wav"
+    _write_stereo(guitar, left, right, sr)
+    _extra, diag = split_lead_rhythm_guitar(
+        guitar,
+        tmp_path / "out",
+        use_basic_pitch=False,
+        emit_mode="prefer_split",
+        thresholds=LeadRhythmThresholds(allow_repetition_emit=True),
+    )
+    assert diag.method == "spatial"

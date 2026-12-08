@@ -76,7 +76,7 @@ import numpy as np
 import soundfile as sf
 
 Outcome = Literal["lead_rhythm", "ambiguous", "skipped"]
-Method = Literal["spatial", "midside", "register", "spectral", "temporal", "none"]
+Method = Literal["spatial", "midside", "register", "spectral", "temporal", "repetition", "none"]
 # confident:    emit only when every gate passes.
 # prefer_split: what the app uses when the person ticks "Split lead and rhythm":
 #               emit whenever two distinct parts were found, even if which one is
@@ -179,6 +179,8 @@ class LeadRhythmThresholds:
     analyze_window_sec: float = ANALYZE_WINDOW_SEC
     # Spectral emit quarantined by default (HPSS ≠ Lead/Rhythm).
     allow_spectral_emit: bool = False
+    # Repetition (loop under a changing line) stays off unless asked.
+    allow_repetition_emit: bool = False
     spatial_balance_min: float = SPATIAL_BALANCE_MIN
     spatial_corr_max: float = SPATIAL_CORR_MAX
     spatial_corr_relaxed_max: float = SPATIAL_CORR_RELAXED_MAX
@@ -204,6 +206,7 @@ class LeadRhythmThresholds:
             "ATT_LR_MIDSIDE_SIDE_RATIO_MIN": ("midside_side_ratio_min", float),
             "ATT_LR_ANALYZE_WINDOW_SEC": ("analyze_window_sec", float),
             "ATT_LR_ALLOW_SPECTRAL_EMIT": ("allow_spectral_emit", _env_bool),
+            "ATT_LR_ALLOW_REPETITION": ("allow_repetition_emit", _env_bool),
             "ATT_LR_SPATIAL_CORR_RELAXED_MAX": ("spatial_corr_relaxed_max", float),
             "ATT_LR_PITCH_DIVERGENCE_SEMITONES_MIN": (
                 "pitch_divergence_semitones_min",
@@ -286,6 +289,7 @@ _METHOD_PHRASE = {
     "midside": "centered versus wide placement in the mix",
     "register": "high versus low range",
     "spectral": "tone (experimental)",
+    "repetition": "a repeating part under a changing line",
 }
 
 
@@ -1724,6 +1728,38 @@ def _match_length(stereo: np.ndarray, n: int) -> np.ndarray:
     return np.pad(st, ((0, n - len(st)), (0, 0)))
 
 
+def _emit_repetition_split(
+    data: np.ndarray,
+    sr: int,
+    out_dir: Path,
+    features: dict[str, Any],
+) -> tuple[LeadRhythmDiagnostics, dict[str, Path]] | None:
+    """Lead = varying part, Rhythm = repeating part. None keeps the earlier decision."""
+    from audio_to_tab.repetition_mask import repetition_mask
+
+    gain = repetition_mask(data, sr)
+    if gain is None:
+        return None
+    gain = np.asarray(gain, dtype=np.float32).reshape(-1)
+    if gain.shape[0] != len(data):
+        return None
+    g = gain[:, None]
+    lead = (1.0 - g) * data
+    rhythm = g * data
+    lead_path = _write_stem(out_dir / "lead_guitar.wav", lead, sr)
+    rhythm_path = _write_stem(out_dir / "rhythm_guitar.wav", rhythm, sr)
+    return (
+        LeadRhythmDiagnostics(
+            outcome="lead_rhythm",
+            reason="split via repetition",
+            method="repetition",
+            features=dict(features),
+            reason_code="split",
+        ),
+        {"lead_guitar": lead_path, "rhythm_guitar": rhythm_path},
+    )
+
+
 def split_lead_rhythm_guitar(
     guitar_path: Path,
     output_dir: Path,
@@ -1745,7 +1781,10 @@ def split_lead_rhythm_guitar(
     or center/wide split that missed the confidence gate. A high-versus-low
     register cut is withheld in every emit mode. In ``confident`` mode a failed
     split keeps the single Guitar stem. Spectral candidates never emit unless
-    ``thresholds.allow_spectral_emit``.
+    ``thresholds.allow_spectral_emit``. A repetition mask runs only when
+    ``thresholds.allow_repetition_emit`` is true, after temporal is not
+    confident and the spatial or mid-side candidate failed its gates. It is
+    never used instead of a spatial or mid-side split that passed.
     """
     thr = LeadRhythmThresholds.from_env(thresholds)
     out_dir = Path(output_dir)
@@ -1840,6 +1879,16 @@ def split_lead_rhythm_guitar(
             ),
             {"lead_guitar": lead_path, "rhythm_guitar": rhythm_path},
         )
+
+    # Repetition stays off unless asked. Temporal already returned above when
+    # it was confident. A spatial or mid-side split that passed its gates is
+    # left to the emit path below; this never replaces it.
+    placement_passed = sim_ok and sim_method in ("spatial", "midside")
+    if thr.allow_repetition_emit and not placement_passed:
+        emitted = _emit_repetition_split(data, sr, out_dir, features)
+        if emitted is not None:
+            rep_diag, rep_extra = emitted
+            return _finish(rep_diag, rep_extra)
 
     # 2) No usable candidate at all.
     if sim.best is None:
