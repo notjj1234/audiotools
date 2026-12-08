@@ -2,8 +2,10 @@
 
 Spatial + register (STFT band) candidates, then Basic Pitch role features with a
 confidence gate. HPSS spectral pairs are kept for diagnostics only and never
-emitted as Lead/Rhythm. Emits lead_guitar / rhythm_guitar only when confident;
-always keeps the original guitar stem when attempted.
+emitted as Lead/Rhythm. A high-versus-low register pair is still computed and
+then withheld; it is never written as Lead and Rhythm. Emits lead_guitar /
+rhythm_guitar only when confident; always keeps the original guitar stem when
+attempted.
 
 Root cause (2026-07-17): most real two-guitar mixes are not hard-panned to
 opposite channels (that is a stylistic choice, not the norm), yet
@@ -80,7 +82,8 @@ Method = Literal["spatial", "midside", "register", "spectral", "temporal", "none
 #               emit whenever two distinct parts were found, even if which one is
 #               the lead is a best guess (flagged, and swappable in the mixer).
 #               Still keeps one Guitar when there is only one part.
-# best_effort:  always emit something (eval / legacy ``dual_guitar``).
+# best_effort:  still writes a left/right or center/wide split that missed the
+#               confidence gate. A high-versus-low register cut is withheld.
 EmitMode = Literal["confident", "prefer_split", "best_effort"]
 EMIT_MODES = ("confident", "prefer_split", "best_effort")
 
@@ -273,6 +276,7 @@ REASON_CODES = (
     "split",
     "split_low_confidence",
     "split_labels_unsure",
+    "register_withheld",
 )
 SPLIT_REASON_CODES = frozenset({"split", "split_low_confidence", "split_labels_unsure"})
 
@@ -328,6 +332,10 @@ def user_message_for(
             "Splitting them would add clicks, dropouts, and musical noise, which is "
             "worse for practice than still hearing the other part. This stays one Guitar track."
         )
+    if reason_code == "register_withheld":
+        return (
+            "A high-versus-low cut was not used as Lead and Rhythm, so this stays one Guitar track."
+        )
     phrase = _METHOD_PHRASE.get(str(method), "the guitar's playing style")
     simultaneous = (features or {}).get("simultaneous_method")
     if method == "temporal" and simultaneous in _METHOD_PHRASE:
@@ -358,6 +366,8 @@ def infer_reason_code(
     """Reason code for diagnostics written before ``reason_code`` existed."""
     if outcome == "lead_rhythm":
         return "split_low_confidence" if (forced_emit or low_confidence) else "split"
+    if method == "register":
+        return "register_withheld"
     if outcome == "skipped":
         return "missing"
     if method in ("spatial", "midside"):
@@ -1731,9 +1741,11 @@ def split_lead_rhythm_guitar(
     register last). Writes ``guitar_split_diagnostics.json`` whenever a guitar
     stem exists (with ``reason_code`` and a plain ``user_message``). Emits stereo,
     full-length ``lead_guitar.wav`` + ``rhythm_guitar.wav`` only when a method
-    passes its gates, or when ``emit_mode`` is ``best_effort``. In ``confident``
-    mode a failed split keeps the single Guitar stem. Spectral candidates never
-    emit unless ``thresholds.allow_spectral_emit``.
+    passes its gates, or when ``emit_mode`` is ``best_effort`` for a left/right
+    or center/wide split that missed the confidence gate. A high-versus-low
+    register cut is withheld in every emit mode. In ``confident`` mode a failed
+    split keeps the single Guitar stem. Spectral candidates never emit unless
+    ``thresholds.allow_spectral_emit``.
     """
     thr = LeadRhythmThresholds.from_env(thresholds)
     out_dir = Path(output_dir)
@@ -1844,16 +1856,31 @@ def split_lead_rhythm_guitar(
         )
 
     best = sim.best
+    if best.method == "register":
+        features["skipped_emit"] = True
+        return _finish(
+            LeadRhythmDiagnostics(
+                outcome="ambiguous",
+                reason="high-versus-low register cut withheld; combined Guitar kept",
+                separability_score=best.separability,
+                role_confidence=sim.margin,
+                method="register",
+                correlation=best.correlation,
+                balance_ratio=best.balance_ratio,
+                features=features,
+                reason_code="register_withheld",
+            )
+        )
+
     if sim.forced:
         features["forced_emit"] = True
         features["low_confidence"] = True
 
     # Two distinct parts were found (they separate well), only the labels are
-    # uncertain. A fixed register crossover never counts as "two parts" unless
-    # its high stream is clearly a single-note line.
+    # uncertain. A fixed register crossover is withheld above and is not two parts.
     two_parts = (
         not sim.low_sep
-        and best.method in ("spatial", "midside", "register")
+        and best.method in ("spatial", "midside")
         and not sim.feat_detail.get("register_needs_single_note_lead")
     )
     labels_unsure = sim.forced and two_parts

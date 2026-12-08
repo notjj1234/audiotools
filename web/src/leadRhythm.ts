@@ -36,6 +36,8 @@ const FALLBACK_TEXT: Record<string, string> = {
     "Both guitars are in the center and playing at the same time. Splitting them would add clicks, dropouts, and musical noise, which is worse for practice than still hearing the other part. This stays one Guitar track.",
   unclear_roles:
     "Two guitar parts were found, but it wasn't clear which one is the lead, so they were kept together as one Guitar track.",
+  register_withheld:
+    "A high-versus-low cut was not used as Lead and Rhythm, so this stays one Guitar track.",
   split: "Split into Lead and Rhythm.",
   split_low_confidence: "Split into Lead and Rhythm as a best guess; the labels may be wrong.",
   split_labels_unsure:
@@ -53,6 +55,7 @@ export function splitNotice(diag: Record<string, unknown> | null | undefined): S
   let code = String(diag.reason_code ?? "");
   if (!code) {
     if (outcome === "lead_rhythm") code = forced ? "split_low_confidence" : "split";
+    else if (method === "register") code = "register_withheld";
     else if (outcome === "skipped") code = "missing";
     else if (method === "spatial" || method === "midside") code = "overlap";
     else code = "one_part";

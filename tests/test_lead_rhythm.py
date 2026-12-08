@@ -232,7 +232,7 @@ def test_split_lead_rhythm_success_without_basic_pitch(tmp_path: Path):
 
 
 def test_split_lead_rhythm_mono_skips_by_default(tmp_path: Path):
-    """Mono guitar does not emit Lead/Rhythm in confident mode."""
+    """A centered single tone is a high-versus-low cut, so it stays one Guitar."""
     sr = 44100
     t = np.linspace(0, 1.0, sr, endpoint=False)
     mono = np.sin(2 * np.pi * 440 * t)
@@ -240,15 +240,16 @@ def test_split_lead_rhythm_mono_skips_by_default(tmp_path: Path):
     _write_stereo(guitar, mono, mono, sr)
     extra, diag = split_lead_rhythm_guitar(guitar, tmp_path, use_basic_pitch=False)
     assert diag.outcome == "ambiguous"
+    assert diag.method == "register"
+    assert diag.reason_code == "register_withheld"
     assert "lead_guitar" not in extra
     assert "rhythm_guitar" not in extra
-    assert diag.forced_emit or diag.low_confidence
     assert "guitar_split_diagnostics" in extra
     assert guitar.exists()
 
 
-def test_split_lead_rhythm_mono_emits_best_effort(tmp_path: Path):
-    """Mono guitar still gets Lead/Rhythm WAVs when best_effort is requested."""
+def test_split_lead_rhythm_mono_best_effort_withholds_register(tmp_path: Path):
+    """best_effort does not write a centered tone's high-versus-low cut as Lead and Rhythm."""
     sr = 44100
     t = np.linspace(0, 1.0, sr, endpoint=False)
     mono = np.sin(2 * np.pi * 440 * t)
@@ -257,9 +258,10 @@ def test_split_lead_rhythm_mono_emits_best_effort(tmp_path: Path):
     extra, diag = split_lead_rhythm_guitar(
         guitar, tmp_path, use_basic_pitch=False, emit_mode="best_effort"
     )
-    assert diag.outcome == "lead_rhythm"
-    assert "lead_guitar" in extra and "rhythm_guitar" in extra
-    assert diag.forced_emit or diag.low_confidence
+    assert diag.outcome == "ambiguous"
+    assert diag.method == "register"
+    assert diag.reason_code == "register_withheld"
+    assert "lead_guitar" not in extra and "rhythm_guitar" not in extra
     assert "guitar_split_diagnostics" in extra
     assert guitar.exists()
 
@@ -277,7 +279,7 @@ def test_split_prefers_spatial_over_spectral(tmp_path: Path):
 
 
 def test_spectral_emit_quarantined_falls_back_to_musical_pair(tmp_path: Path):
-    """HPSS-only path must not be the emit source; fallback still emits Lead/Rhythm."""
+    """HPSS is not emitted. A centered fallback is the register cut, which is withheld."""
     sr = 44100
     t = np.linspace(0, 1.5, int(sr * 1.5), endpoint=False)
     mono = np.sin(2 * np.pi * 440 * t) + 0.5 * np.random.RandomState(0).randn(len(t))
@@ -292,10 +294,10 @@ def test_spectral_emit_quarantined_falls_back_to_musical_pair(tmp_path: Path):
     extra, diag = split_lead_rhythm_guitar(
         guitar, tmp_path, use_basic_pitch=False, thresholds=thr, emit_mode="best_effort"
     )
-    assert "lead_guitar" in extra and "rhythm_guitar" in extra
-    assert diag.outcome == "lead_rhythm"
-    assert diag.method != "spectral" or thr.allow_spectral_emit
-    assert diag.method in ("register", "midside", "spatial")
+    assert "lead_guitar" not in extra and "rhythm_guitar" not in extra
+    assert diag.outcome == "ambiguous"
+    assert diag.method == "register"
+    assert diag.reason_code == "register_withheld"
 
 
 def test_spectral_long_tail_silence_pad(tmp_path: Path):
@@ -548,6 +550,28 @@ def test_spatial_split_keeps_stereo_and_full_length(tmp_path: Path):
         assert np.sqrt(np.mean(stem[-sr:] ** 2)) > 0.05  # not silent at the end
 
 
+def test_register_cut_is_not_labeled_lead_rhythm(tmp_path: Path):
+    """A centered high-versus-low cut stays one Guitar track in every emit mode."""
+    sr = 44100
+    t = np.linspace(0, 1.5, int(sr * 1.5), endpoint=False)
+    mono = (0.3 * np.sin(2 * np.pi * 150 * t) + 0.3 * np.sin(2 * np.pi * 1500 * t)).astype(
+        np.float32
+    )
+    guitar = tmp_path / "guitar.wav"
+    _write_stereo(guitar, mono, mono, sr)
+    message = (
+        "A high-versus-low cut was not used as Lead and Rhythm, so this stays one Guitar track."
+    )
+    for mode in ("best_effort", "prefer_split", "confident"):
+        extra, diag = split_lead_rhythm_guitar(
+            guitar, tmp_path / mode, use_basic_pitch=False, emit_mode=mode
+        )
+        assert "lead_guitar" not in extra
+        assert diag.reason_code == "register_withheld"
+        assert diag.user_message == message
+        assert "Split into Lead" not in diag.user_message
+
+
 def test_register_pair_renders_whole_song(tmp_path: Path):
     """v1 rendered only the analysis window and padded silence (stems went quiet after 90 s)."""
     sr = 8000
@@ -730,6 +754,14 @@ def test_user_message_for_every_code():
     )
     assert "when each part plays" in msg and "centered" in msg and "1:12–1:40" in msg
     assert "best guess" in user_message_for("split_low_confidence", method="register")
+
+
+def test_infer_reason_code_withholds_register():
+    from audio_to_tab.lead_rhythm import infer_reason_code
+
+    assert infer_reason_code("ambiguous", "register") == "register_withheld"
+    assert infer_reason_code("skipped", "register") == "register_withheld"
+    assert infer_reason_code("lead_rhythm", "register", forced_emit=True) == "split_low_confidence"
 
 
 def test_overlap_message_says_why_it_stays_one_track():

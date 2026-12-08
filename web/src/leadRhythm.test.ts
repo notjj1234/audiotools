@@ -35,6 +35,15 @@ describe("splitNotice", () => {
     expect(n?.text).toContain("best guess");
   });
 
+  it("keeps a withheld high-versus-low cut as one Guitar track", () => {
+    const n = splitNotice({ outcome: "ambiguous", reason_code: "register_withheld" });
+    expect(n?.split).toBe(false);
+    expect(n?.text).toBe(
+      "A high-versus-low cut was not used as Lead and Rhythm, so this stays one Guitar track.",
+    );
+    expect(n?.text.includes("Split into Lead")).toBe(false);
+  });
+
   it("maps older results without a reason code", () => {
     expect(splitNotice({ outcome: "ambiguous", method: "midside" })?.text).toBe(
       "Both guitars are in the center and playing at the same time. Splitting them would add clicks, dropouts, and musical noise, which is worse for practice than still hearing the other part. This stays one Guitar track.",

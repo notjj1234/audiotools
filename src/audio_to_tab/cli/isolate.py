@@ -87,10 +87,7 @@ def main() -> None:
     parser.add_argument(
         "--lead-rhythm",
         action="store_true",
-        help=(
-            "Deprecated alias for --lead-rhythm-mode best_effort (always emit Lead/Rhythm "
-            "even when confidence gates fail)."
-        ),
+        help="Deprecated alias for --lead-rhythm-mode best_effort.",
     )
     parser.add_argument(
         "--lead-rhythm-mode",
@@ -99,8 +96,9 @@ def main() -> None:
         help=(
             "Lead/Rhythm emit policy (default: confident). confident skips low-confidence "
             "splits; prefer_split (what the app uses) splits whenever two distinct parts "
-            "are found, labelling uncertain roles as a best guess; best_effort always "
-            "writes lead_guitar/rhythm_guitar when possible."
+            "are found, labelling uncertain roles as a best guess; best_effort still "
+            "writes a left/right or center/wide split that missed the confidence gate, "
+            "and it does not write a high-versus-low cut as Lead and Rhythm."
         ),
     )
     parser.add_argument(
