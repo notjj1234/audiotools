@@ -829,8 +829,8 @@ def test_separate_stems_lead_rhythm_skips_mono_by_default(tmp_path: Path):
     assert "lead_guitar" not in presence or not presence.get("lead_guitar", {}).get("present", False)
 
 
-def test_separate_stems_lead_rhythm_best_effort_emits_on_mono(tmp_path: Path):
-    """best_effort mode still emits Lead + Rhythm on mono guitar."""
+def test_separate_stems_lead_rhythm_best_effort_withholds_register_on_mono(tmp_path: Path):
+    """best_effort does not label a high-versus-low cut of a mono guitar as Lead and Rhythm."""
     audio = tmp_path / "song.wav"
     audio.write_bytes(b"fake-wav")
     out_dir = tmp_path / "stems"
@@ -863,14 +863,14 @@ def test_separate_stems_lead_rhythm_best_effort_emits_on_mono(tmp_path: Path):
         )
 
     assert "guitar" in artifacts
-    assert "lead_guitar" in artifacts
-    assert "rhythm_guitar" in artifacts
+    assert "lead_guitar" not in artifacts
+    assert "rhythm_guitar" not in artifacts
     diag = json.loads(artifacts["guitar_split_diagnostics"].read_text(encoding="utf-8"))
-    assert diag["outcome"] == "lead_rhythm"
+    assert diag["outcome"] == "ambiguous"
+    assert diag["reason_code"] == "register_withheld"
     presence = json.loads(artifacts["stem_presence_diagnostics"].read_text(encoding="utf-8"))
-    assert presence["guitar"]["present"] is False
-    assert presence["lead_guitar"]["present"] is True
-    assert presence["rhythm_guitar"]["present"] is True
+    assert presence["guitar"]["present"] is True
+    assert "lead_guitar" not in presence or not presence.get("lead_guitar", {}).get("present", False)
 
 
 def test_isolate_config_dual_guitar_aliases_lead_rhythm():
