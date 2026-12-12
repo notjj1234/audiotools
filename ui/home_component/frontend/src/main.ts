@@ -494,7 +494,10 @@ function paint(props: Props): void {
       files.append(empty);
     } else if (shown.length === 0) {
       const empty = el("p", "empty");
-      empty.textContent = "No songs match that search.";
+      if (needle) empty.textContent = "No songs match that search.";
+      else if (libraryFilter === "analyse") empty.textContent = "No songs waiting for analysis.";
+      else if (libraryFilter === "practice") empty.textContent = "No songs ready to practice.";
+      else empty.textContent = "Nothing in this view.";
       files.append(empty);
     } else {
       const picking = selectMode && libraryFilter !== "deleted";
