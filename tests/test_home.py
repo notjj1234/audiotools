@@ -480,6 +480,26 @@ def test_home_v2_keeps_the_legacy_path():
     assert "#E9EEF5" not in css
 
 
+def test_home_filter_empty_states_do_not_claim_a_missed_search():
+    root = Path(__file__).resolve().parents[1]
+    frontend = (
+        root / "ui" / "home_component" / "frontend" / "src" / "main.ts"
+    ).read_text(encoding="utf-8")
+    assert 'if (needle) empty.textContent = "No songs match that search.";' in frontend
+    assert "No songs waiting for analysis." in frontend
+    assert "No songs ready to practice." in frontend
+    assert "Nothing in this view." in frontend
+    built = "".join(
+        path.read_text(encoding="utf-8", errors="ignore")
+        for path in (
+            root / "ui" / "home_component" / "frontend" / "build" / "assets"
+        ).glob("index-*.js")
+    )
+    assert "No songs waiting for analysis." in built
+    assert "No songs ready to practice." in built
+    assert "Nothing in this view." in built
+
+
 def test_home_v2_first_open_does_not_rerun_through_skeletons():
     source = (
         Path(__file__).resolve().parents[1] / "ui" / "pages" / "home.py"
