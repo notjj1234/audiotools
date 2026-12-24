@@ -646,10 +646,10 @@ def _instantiate_melband_model(config: dict, ckpt_path: Path, device):
 
 
 def _instantiate_bs_roformer_model(config: dict, ckpt_path: Path, device):
-    from bs_roformer import get_model_from_config
-
     if "num_bands" in (config.get("model") or {}):
         return _instantiate_melband_model(config, ckpt_path, device)
+
+    from bs_roformer import get_model_from_config
     try:
         model = get_model_from_config("bs_roformer", config)
     except TypeError:

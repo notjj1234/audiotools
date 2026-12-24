@@ -10,6 +10,8 @@ from sqlalchemy.orm import sessionmaker
 
 def configure_backend(tmp_path: Path, monkeypatch, **env: str):
     """Apply env, rebuild engine/session, recreate tables, return main module."""
+    tmp_path = Path(tmp_path)
+    tmp_path.mkdir(parents=True, exist_ok=True)
     defaults = {
         "ATT_ENV": "development",
         "ATT_REQUIRE_AUTH": "false",
@@ -34,6 +36,7 @@ def configure_backend(tmp_path: Path, monkeypatch, **env: str):
 
     new_settings = config_mod.Settings()
     config_mod.settings = new_settings
+    Path(new_settings.data_dir).mkdir(parents=True, exist_ok=True)
 
     import backend.db as db_mod
     import backend.auth as auth_mod

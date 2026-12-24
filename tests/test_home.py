@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -921,7 +922,9 @@ def test_existing_duration_reads_songs_saved_before_the_summary_had_a_length(tmp
     row = {"analysis": summary, "artifacts": {"analysis": str(path)}}
     assert existing_duration(row, summary) == "1:04"
 
+    before = path.stat()
     path.write_text("{bad", encoding="utf-8")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert existing_duration(row, summary) == ""
     row["artifacts"]["analysis"] = str(tmp_path / "gone.json")
     assert existing_duration(row, summary) == ""

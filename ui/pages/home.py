@@ -504,7 +504,7 @@ def clock_duration(raw: object) -> str:
 
 
 @lru_cache(maxsize=1024)
-def _stored_duration(path: str, mtime_ns: int) -> float | None:
+def _stored_duration(path: str, mtime_ns: int, size: int) -> float | None:
     """Length in one analysis.json. Cached: the file also holds every chord."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -522,11 +522,11 @@ def existing_duration(row: dict, summary: dict | None) -> str:
         # Songs saved before the summary carried the length.
         path = (row.get("artifacts") or {}).get("analysis")
         try:
-            mtime_ns = Path(str(path)).stat().st_mtime_ns if path else None
+            stat = Path(str(path)).stat() if path else None
         except OSError:
-            mtime_ns = None
-        if mtime_ns is not None:
-            raw = _stored_duration(str(path), mtime_ns)
+            stat = None
+        if stat is not None:
+            raw = _stored_duration(str(path), stat.st_mtime_ns, stat.st_size)
     return clock_duration(raw)
 
 
