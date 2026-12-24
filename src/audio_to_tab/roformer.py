@@ -29,6 +29,7 @@ import pickle
 import shutil
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
@@ -96,9 +97,20 @@ def is_roformer_backend_available() -> bool:
     return is_roformer_available() or is_audio_separator_available()
 
 
+def _melband_roformer_cls():
+    """Return the MelBand constructor when a runtime that can build it is installed."""
+    try:
+        from audio_separator.separator.uvr_lib_v5.roformer.mel_band_roformer import (
+            MelBandRoformer,
+        )
+    except Exception:
+        return None
+    return MelBandRoformer
+
+
 def is_guitar_refine_available() -> bool:
     """True when the MelBand guitar specialist can run (refine extra)."""
-    return is_roformer_backend_available()
+    return _melband_roformer_cls() is not None
 
 
 def separator_cache_dir() -> Path:
@@ -322,6 +334,21 @@ def _resolve_bs_roformer_sw_assets() -> tuple[Path, Path]:
     return download_bs_roformer_sw_weights()
 
 
+def _bs_roformer_chunk_count(config, length: int) -> int:
+    """Match ``bs_roformer.inference.demix_track`` chunk count for live progress."""
+    if hasattr(config.inference, "chunk_size"):
+        chunk_size = int(config.inference.chunk_size)
+    elif hasattr(config, "audio") and hasattr(config.audio, "chunk_size"):
+        chunk_size = int(config.audio.chunk_size)
+    else:
+        chunk_size = 588800
+    n_overlap = max(1, int(getattr(config.inference, "num_overlap", 2) or 2))
+    step = max(1, chunk_size // n_overlap)
+    border = chunk_size - step
+    total_length = length + (2 * border if length > 2 * border and border > 0 else 0)
+    return max(1, (total_length + step - 1) // step)
+
+
 def _run_via_bs_roformer_infer(
     audio_path: Path,
     dest_dir: Path,
@@ -329,6 +356,7 @@ def _run_via_bs_roformer_infer(
     ckpt_path: Path,
     yaml_path: Path,
     device: str,
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Path]:
     """Run BS-RoFormer-SW using the official bs-roformer-infer demix path."""
     import numpy as np
@@ -365,20 +393,38 @@ def _run_via_bs_roformer_infer(
         mix = mix[:, :2]
     mixture = torch.tensor(mix.T, dtype=torch.float32)
 
+    total_chunks = _bs_roformer_chunk_count(config, int(mixture.shape[1]))
+    chunk_state = {"done": 0}
+    hook_handle = None
+    if on_chunk_progress is not None and hasattr(model, "register_forward_hook"):
+
+        def _after_chunk(_module, _inp, _out):
+            chunk_state["done"] += 1
+            with suppress(Exception):
+                on_chunk_progress(min(chunk_state["done"], total_chunks), total_chunks)
+
+        hook_handle = model.register_forward_hook(_after_chunk)
+
     try:
-        res, _first = demix_track(config, model, mixture, dev, first_chunk_time=None)
-    except Exception as exc:
-        if dev.type != "cpu":
-            logger.warning(
-                "BS-RoFormer %s run failed (%s); retrying on CPU", dev.type, exc
-            )
-            _cap_cpu_threads("cpu")
-            model = model.to("cpu")
-            res, _first = demix_track(
-                config, model, mixture.cpu(), torch.device("cpu"), first_chunk_time=None
-            )
-        else:
-            raise
+        try:
+            res, _first = demix_track(config, model, mixture, dev, first_chunk_time=None)
+        except Exception as exc:
+            if dev.type != "cpu":
+                logger.warning(
+                    "BS-RoFormer %s run failed (%s); retrying on CPU", dev.type, exc
+                )
+                chunk_state["done"] = 0
+                _cap_cpu_threads("cpu")
+                model = model.to("cpu")
+                res, _first = demix_track(
+                    config, model, mixture.cpu(), torch.device("cpu"), first_chunk_time=None
+                )
+            else:
+                raise
+    finally:
+        if hook_handle is not None:
+            with suppress(Exception):
+                hook_handle.remove()
     instruments = list(config.training.instruments)
     if getattr(config.training, "target_instrument", None) is not None:
         instruments = [config.training.target_instrument]
@@ -428,6 +474,7 @@ def _demix_track(
     chunk_size: int,
     n_overlap: int,
     num_stems: int,
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ):
     """Overlap-add inference (ZFTurbo-style). ``mix`` is (channels, samples)."""
     import numpy as np
@@ -449,9 +496,11 @@ def _demix_track(
     result = np.zeros((num_stems, channels, total), dtype=np.float32)
     counter = np.zeros(total, dtype=np.float32)
 
+    starts = range(0, total, step)
+    total_chunks = max(1, len(starts))
     model.eval()
     with torch.no_grad():
-        for start in range(0, total, step):
+        for chunk_idx, start in enumerate(starts, start=1):
             end = min(start + chunk_size, total)
             chunk = mix_p[:, start:end]
             if chunk.shape[1] < chunk_size:
@@ -476,6 +525,9 @@ def _demix_track(
             stems_out = min(num_stems, y_np.shape[0])
             result[:stems_out, :, start:end] += y_np[:stems_out, :, :sl] * w
             counter[start:end] += w
+            if on_chunk_progress is not None:
+                with suppress(Exception):
+                    on_chunk_progress(chunk_idx, total_chunks)
 
     result /= np.maximum(counter, 1e-8)[None, None, :]
     return result[:, :, :length]
@@ -531,20 +583,9 @@ def _write_stems(
     return artifacts
 
 
-def _instantiate_bs_roformer_model(config: dict, ckpt_path: Path, device):
+def _load_checkpoint_state(ckpt_path: Path):
     import torch
-    from bs_roformer import get_model_from_config
 
-    model_type = "bs_roformer"
-    if "num_bands" in (config.get("model") or {}):
-        model_type = "mel_band_roformer"
-    try:
-        model = get_model_from_config(model_type, config)
-    except TypeError:
-        # Some versions want a ConfigDict.
-        from ml_collections import ConfigDict
-
-        model = get_model_from_config(model_type, ConfigDict(config))
     try:
         state = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
     except (RuntimeError, pickle.UnpicklingError) as exc:
@@ -555,6 +596,70 @@ def _instantiate_bs_roformer_model(config: dict, ckpt_path: Path, device):
             if key in state and isinstance(state[key], dict):
                 state = state[key]
                 break
+    return state
+
+
+def _instantiate_melband_model(config: dict, ckpt_path: Path, device):
+    """Build MelBand-RoFormer from the becruily yaml and load its checkpoint.
+
+    ``bs-roformer-infer`` 0.1.5 only constructs BS-RoFormer and returns None for
+    ``mel_band_roformer``. The installed MelBand class also ignores the yaml
+    ``mlp_expansion_factor`` when building mask estimators, so the guitar
+    checkpoint cannot load unless that factor is applied.
+    """
+    import inspect
+
+    model_cls = _melband_roformer_cls()
+    if model_cls is None:
+        raise RuntimeError(
+            "MelBand guitar refine is not available. " + ROFORMER_INSTALL_HINT
+        )
+    import audio_separator.separator.uvr_lib_v5.roformer.mel_band_roformer as mbr
+    model_cfg = dict(config.get("model") or {})
+    allowed = set(inspect.signature(model_cls.__init__).parameters) - {"self"}
+    kwargs = {key: value for key, value in model_cfg.items() if key in allowed}
+    window_sizes = kwargs.get("multi_stft_resolutions_window_sizes")
+    if isinstance(window_sizes, list):
+        kwargs["multi_stft_resolutions_window_sizes"] = tuple(window_sizes)
+    expansion = int(model_cfg.get("mlp_expansion_factor") or 1)
+    original_init = mbr.MaskEstimator.__init__
+
+    def _mask_init(self, dim, dim_inputs, depth, mlp_expansion_factor=expansion):
+        return original_init(
+            self, dim, dim_inputs, depth, mlp_expansion_factor=expansion
+        )
+
+    mbr.MaskEstimator.__init__ = _mask_init
+    try:
+        model = model_cls(**kwargs)
+    finally:
+        mbr.MaskEstimator.__init__ = original_init
+    state = _load_checkpoint_state(ckpt_path)
+    result = model.load_state_dict(state, strict=False)
+    if result.missing_keys:
+        logger.warning("Missing keys in state_dict: %s", result.missing_keys)
+    if result.unexpected_keys:
+        logger.warning("Unexpected keys in state_dict: %s", result.unexpected_keys)
+    model.eval()
+    model.to(device)
+    return model
+
+
+def _instantiate_bs_roformer_model(config: dict, ckpt_path: Path, device):
+    from bs_roformer import get_model_from_config
+
+    if "num_bands" in (config.get("model") or {}):
+        return _instantiate_melband_model(config, ckpt_path, device)
+    try:
+        model = get_model_from_config("bs_roformer", config)
+    except TypeError:
+        # Some versions want a ConfigDict.
+        from ml_collections import ConfigDict
+
+        model = get_model_from_config("bs_roformer", ConfigDict(config))
+    if model is None:
+        raise RuntimeError("BS-RoFormer model could not be constructed from its config")
+    state = _load_checkpoint_state(ckpt_path)
     result = model.load_state_dict(state, strict=False)
     if result.missing_keys:
         logger.warning("Missing keys in state_dict: %s", result.missing_keys)
@@ -574,6 +679,7 @@ def _run_inprocess(
     device: str,
     stem_names: tuple[str, ...],
     num_stems: int,
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Path]:
     """Legacy in-process demix for MelBand configs; BS-RoFormer uses infer API."""
     _cap_cpu_threads(device)
@@ -584,6 +690,7 @@ def _run_inprocess(
             ckpt_path=ckpt_path,
             yaml_path=yaml_path,
             device=device,
+            on_chunk_progress=on_chunk_progress,
         )
 
     import numpy as np
@@ -604,6 +711,7 @@ def _run_inprocess(
         chunk_size=chunk_size,
         n_overlap=n_overlap,
         num_stems=num_stems,
+        on_chunk_progress=on_chunk_progress,
     )
     if num_stems == 1 and len(stem_names) >= 2:
         # Specialist outputs Guitar only; Other is the residual.
@@ -619,6 +727,7 @@ def run_bs_roformer_sw(
     output_root: Path,
     *,
     device: str = "cpu",
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Path]:
     """
     6-stem BS-RoFormer-SW into ``output_root/bs_roformer_sw/<track>/``.
@@ -637,9 +746,10 @@ def run_bs_roformer_sw(
 
     ckpt, yaml_path = _resolve_bs_roformer_sw_assets()
     try:
-        return _run_via_bs_roformer_infer(
-            src, dest, ckpt_path=ckpt, yaml_path=yaml_path, device=device
-        )
+        infer_kwargs = {"ckpt_path": ckpt, "yaml_path": yaml_path, "device": device}
+        if on_chunk_progress is not None:
+            infer_kwargs["on_chunk_progress"] = on_chunk_progress
+        return _run_via_bs_roformer_infer(src, dest, **infer_kwargs)
     except Exception as exc:
         logger.warning("bs-roformer-infer BS-RoFormer-SW run failed: %s", exc)
         raise RuntimeError(f"BS-RoFormer-SW separation failed: {exc}") from exc
@@ -687,6 +797,7 @@ def run_melband_guitar(
     output_root: Path,
     *,
     device: str = "cpu",
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Path]:
     """2-stem MelBand guitar specialist → ``guitar.wav`` (+ ``other.wav`` when present)."""
     src = Path(audio_path)
@@ -694,17 +805,18 @@ def run_melband_guitar(
     dest.mkdir(parents=True, exist_ok=True)
     ckpt, yaml_path = download_melband_guitar_weights()
 
-    if is_roformer_available():
+    if _melband_roformer_cls() is not None:
         try:
-            found = _run_inprocess(
-                src,
-                dest,
-                ckpt_path=ckpt,
-                yaml_path=yaml_path,
-                device=device,
-                stem_names=("guitar", "other"),
-                num_stems=1,
-            )
+            inproc_kwargs = {
+                "ckpt_path": ckpt,
+                "yaml_path": yaml_path,
+                "device": device,
+                "stem_names": ("guitar", "other"),
+                "num_stems": 1,
+            }
+            if on_chunk_progress is not None:
+                inproc_kwargs["on_chunk_progress"] = on_chunk_progress
+            found = _run_inprocess(src, dest, **inproc_kwargs)
             if "guitar" in found:
                 return found
         except Exception as exc:
@@ -735,6 +847,7 @@ def refine_guitar_from_stems(
     *,
     device: str = "cpu",
     work_dir: Path | None = None,
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Path]:
     """Replace ``guitar`` using MelBand on guitar + residual ``other`` when present."""
     from audio_to_tab.mixer import mix_stems_to_wav
@@ -757,7 +870,10 @@ def refine_guitar_from_stems(
             )
             source = mixed
 
-        refined = run_melband_guitar(source, work / "out", device=device)
+        mb_kwargs: dict = {"device": device}
+        if on_chunk_progress is not None:
+            mb_kwargs["on_chunk_progress"] = on_chunk_progress
+        refined = run_melband_guitar(source, work / "out", **mb_kwargs)
         new_guitar = refined.get("guitar")
         if new_guitar is not None and Path(new_guitar).is_file():
             shutil.copy2(new_guitar, guitar)
@@ -782,15 +898,17 @@ def run_roformer_model(
     *,
     model: str,
     device: str = "cpu",
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Path]:
     """Dispatch an opt-in RoFormer model into ``output_root/<model>/<track>/``."""
     src = Path(audio_path)
     root = Path(output_root)
     _refuse_long_roformer_audio(src)
+    extra = {"on_chunk_progress": on_chunk_progress} if on_chunk_progress is not None else {}
     if model == BS_ROFORMER_SW_ID:
-        return run_bs_roformer_sw(src, root, device=device)
+        return run_bs_roformer_sw(src, root, device=device, **extra)
     if model == MELBAND_GUITAR_ID:
-        return run_melband_guitar(src, root, device=device)
+        return run_melband_guitar(src, root, device=device, **extra)
     raise ValueError(
         f"Unsupported RoFormer model {model!r}. Choose from: {', '.join(ROFORMER_MODELS)}"
     )
@@ -802,6 +920,7 @@ def run_guitar_refine(
     *,
     residual_path: Path | None = None,
     device: str = "cpu",
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ) -> Path:
     """Refine a guitar stem in place (or to ``output_path``) using MelBand guitar."""
     from audio_to_tab.isolate import ensure_guitar_prerefine_backup, save_guitar_refined_backup
@@ -813,7 +932,8 @@ def run_guitar_refine(
     if residual_path is not None and Path(residual_path).is_file():
         artifacts["other"] = Path(residual_path)
     work = dest.parent / "_guitar_refine"
-    refine_guitar_from_stems(artifacts, device=device, work_dir=work)
+    extra = {"on_chunk_progress": on_chunk_progress} if on_chunk_progress is not None else {}
+    refine_guitar_from_stems(artifacts, device=device, work_dir=work, **extra)
     refined = artifacts["guitar"]
     if Path(refined).resolve() != dest.resolve():
         dest.parent.mkdir(parents=True, exist_ok=True)

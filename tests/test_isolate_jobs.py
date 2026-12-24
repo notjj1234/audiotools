@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+from ui import isolate_jobs
 from ui.isolate_jobs import (
     IsolateJobSpec,
     apply_finished_job_poll_outcome,
@@ -2109,3 +2111,301 @@ def test_forget_jobs_for_run_keeps_the_video_offset(jobs_dir: Path):
     assert video_offset_sec_for_run(run) == 12.5
     assert video_offset_sec_for_run(jobs_dir / "another") == 0.0
     assert list_jobs() == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "ffmpeg failed: ffmpeg version 9.0.1 Copyright (c) 2000-2026 the FFmpeg developers\n"
+            "Error opening input files: Invalid data found when processing input\n",
+            "could not be read",
+        ),
+        ("Process exited before completion", "stopped before it finished"),
+        ("ffmpeg failed: Output file #0 does not contain any stream", "no sound"),
+        ("[Errno 28] No space left on device: '/Users/me/x.wav'", "disk is full"),
+        ("ffmpeg failed: banner\nError writing trailer: No space left on device", "disk is full"),
+        ("MPS backend out of memory (MPS allocated: 9.05 GB)", "enough memory"),
+        ("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB", "enough memory"),
+        (
+            "Demucs failed: urllib.error.URLError: <urlopen error [Errno 8] nodename nor "
+            "servname provided, or not known>",
+            "internet connection",
+        ),
+        ("Failed to download guitar-ft weights from https://example.com/a.th", "internet connection"),
+    ],
+)
+def test_format_job_error_explains_common_failures(raw, expected):
+    """A damaged file used to greet people with ffmpeg's copyright notice."""
+    cleaned = format_job_error(raw)
+    assert expected in cleaned
+    assert "ffmpeg" not in cleaned and "Errno" not in cleaned
+
+
+def test_the_poll_sees_every_job_in_a_full_batch():
+    from ui.isolate_jobs import BATCH_FILE_LIMIT
+    from ui.pages import isolate as page
+
+    assert page._RECENT_JOBS >= 2 * BATCH_FILE_LIMIT
+
+
+def test_the_queue_badge_counts_unfinished_jobs_only(monkeypatch):
+    from ui.pages import isolate as page
+
+    states = ["queued", "running", "paused", "pausing", "succeeded", "failed", "cancelled"]
+    monkeypatch.setattr(page, "list_jobs", lambda **_kw: [{"status": s} for s in states])
+    assert page._queue_visible_count() == 4
+
+
+def test_the_working_card_shows_the_song_being_worked_on(monkeypatch):
+    """A batch shares one tab; the card showed the last song in line."""
+    from types import SimpleNamespace
+
+    from ui.pages import isolate as page
+
+    tab = "new:1"
+    newest_first = [
+        {"id": "c", "status": "queued", "origin_tab": tab},
+        {"id": "b", "status": "queued", "origin_tab": tab},
+        {"id": "a", "status": "running", "origin_tab": tab},
+    ]
+    monkeypatch.setattr(page, "st", SimpleNamespace(session_state={page.SHELL_TAB_KEY: tab}))
+    monkeypatch.setattr(page, "is_new_draft_tab", lambda value: value == tab)
+    monkeypatch.setattr(page, "list_jobs", lambda **_k: newest_first)
+    monkeypatch.setattr(page, "read_status", lambda _id: None)
+
+    assert page._active_tab_job()["id"] == "a"
+    newest_first.pop()
+    assert page._active_tab_job()["id"] == "b"
+
+
+def test_quote_marks_in_a_file_name_stay_quote_marks():
+    from ui.isolate_state import upload_title
+
+    assert upload_title("Song %22Live%22 100%.mp3") == 'Song "Live" 100%'
+
+
+def test_a_batch_song_gets_its_length_measured(jobs_dir: Path, tmp_path: Path, monkeypatch):
+    """Batch jobs never carried one: no length on Home, no estimate, no sections."""
+    from unittest.mock import MagicMock
+
+    from ui import isolate_jobs as jobs
+
+    audio = tmp_path / "song.wav"
+    audio.write_bytes(b"x")
+    out = tmp_path / "run"
+    out.mkdir()
+    seen: list[float | None] = []
+
+    def fake_separate(**_kwargs):
+        (out / "vocals.wav").write_bytes(b"v")
+        return {"vocals": out / "vocals.wav"}
+
+    def fake_analyze(*_args, duration_sec=None, **_kwargs):
+        seen.append(duration_sec)
+        raise RuntimeError("enough")
+
+    monkeypatch.setattr("audio_to_tab.isolate.separate_stems", fake_separate)
+    monkeypatch.setattr("audio_to_tab.isolate.probe_duration_sec", lambda _path: 12.5)
+    monkeypatch.setattr("audio_to_tab.analysis.analyze_audio", fake_analyze)
+    monkeypatch.setattr("ui.media.cleanup_mix_artifacts", lambda *_a, **_k: None)
+    monkeypatch.setattr("audio_to_tab.hardware.ensure_cuda_available", lambda *a, **k: None)
+    monkeypatch.setattr("audio_to_tab.hardware.get_desktop_probe", lambda: MagicMock())
+
+    spec = IsolateJobSpec(
+        id="batch-length",
+        audio_path=str(audio),
+        output_dir=str(out),
+        title="Song",
+        two_stems="vocals",
+        created_at=time.time(),
+    )
+    jobs.enqueue_job(spec)
+    jobs._run_one_job(spec.id)
+
+    assert jobs.read_status(spec.id)["audio_duration_sec"] == 12.5
+    assert seen == [12.5]
+
+
+def _finished_song(root: Path, name: str) -> Path:
+    run = root / name
+    run.mkdir()
+    (run / "vocals.wav").write_bytes(b"x")
+    (run / "meta.json").write_text('{"page": "isolate"}', encoding="utf-8")
+    write_status(f"job-{name}", status="succeeded", run_dir=str(run), created_at=1.0)
+    return run
+
+
+def test_songs_deleted_from_the_mixer_or_queue_can_be_recovered(jobs_dir: Path):
+    """Home kept a deleted song; the mixer and Queue erased it for good."""
+    from ui.library_song import list_trashed_songs, recover_library_song
+
+    for name, remove in (
+        ("mixer", lambda run: delete_library_run(str(run))),
+        ("queue", lambda run: delete_all_finished_jobs(list_jobs(limit=10))),
+    ):
+        run = _finished_song(jobs_dir, name)
+        assert remove(run)
+        assert not run.exists()
+        assert not (jobs_dir / "isolate_jobs" / f"job-{name}").exists()
+        kept = [path for path in list_trashed_songs(jobs_dir) if path.name == name]
+        assert recover_library_song(kept[0], jobs_dir) is not None
+        assert (run / "vocals.wav").read_bytes() == b"x"
+
+
+def test_a_song_that_cannot_be_moved_keeps_its_job_and_files(jobs_dir: Path, monkeypatch):
+    from ui import isolate_jobs as jobs
+
+    run = _finished_song(jobs_dir, "busy")
+    job = {"id": "job-busy", "status": "succeeded", "run_dir": str(run)}
+
+    status = {"state": "analysing", "run_dir": str(run)}
+    monkeypatch.setattr(jobs, "read_background_analysis_status", lambda: status)
+    assert delete_finished_job(job)["ok"] is False
+    assert delete_library_run(str(run)) is False
+
+    def locked(*_args):
+        raise PermissionError("in use")
+
+    status.clear()
+    monkeypatch.setattr(jobs, "delete_library_song", locked)
+    assert delete_library_run(str(run)) is False
+    assert (run / "vocals.wav").is_file()
+    assert read_status("job-busy")["status"] == "succeeded"
+
+
+def _free_disk(monkeypatch, free: int) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("ui.isolate_jobs.shutil.disk_usage", lambda _p: SimpleNamespace(free=free))
+
+
+def test_a_song_that_will_not_fit_is_refused_in_plain_words(monkeypatch):
+    import ui.isolate_jobs as jobs
+
+    _free_disk(monkeypatch, 2 * 1024**3)
+    assert jobs.disk_space_problem() is None
+    assert jobs.disk_space_problem(240) is None
+    problem = jobs.disk_space_problem(3600)
+    assert problem is not None and "Not enough disk space" in problem and "2.0 GB is free" in problem
+    # Shown on the song's card as it is, not cut short.
+    assert jobs.format_job_error(problem) == problem
+
+    _free_disk(monkeypatch, 200 * 1024**2)
+    assert "Not enough disk space" in jobs.disk_space_problem()
+
+
+def test_the_worker_stops_before_filling_the_disk(jobs_dir: Path, monkeypatch, tmp_path: Path):
+    import ui.isolate_jobs as jobs
+
+    _free_disk(monkeypatch, 200 * 1024**2)
+
+    def never(**_kwargs):
+        raise AssertionError("separation must not start")
+
+    monkeypatch.setattr("audio_to_tab.isolate.separate_stems", never)
+    audio = tmp_path / "song.wav"
+    audio.write_bytes(b"x")
+    spec = IsolateJobSpec(
+        id="no-room",
+        audio_path=str(audio),
+        output_dir=str(tmp_path / "out"),
+        title="Song",
+        audio_duration_sec=200.0,
+        created_at=time.time(),
+    )
+    jobs.enqueue_job(spec)
+    jobs._run_one_job(spec.id)
+    status = jobs.read_status(spec.id)
+    assert status["status"] == "failed"
+    assert "Not enough disk space" in status["error"]
+
+
+_needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+
+
+@_needs_ffmpeg
+def test_a_file_that_is_not_audio_is_caught_before_separating(tmp_path):
+    """It was accepted with "Length unknown" and only failed after Separate."""
+    junk = tmp_path / "Broken Song.mp3"
+    junk.write_bytes(b"this is not audio")
+    assert isolate_jobs.unreadable_audio_reason(junk) == isolate_jobs.UNREADABLE_FILE_MESSAGE
+
+
+@_needs_ffmpeg
+def test_a_real_audio_file_is_not_flagged(tmp_path):
+    song = tmp_path / "song.wav"
+    sf.write(song, np.zeros(4410, dtype="float32"), 44100)
+    assert isolate_jobs.unreadable_audio_reason(song) is None
+
+
+def test_without_ffmpeg_nothing_is_blocked(tmp_path, monkeypatch):
+    monkeypatch.setattr(isolate_jobs.shutil, "which", lambda _name: None)
+    junk = tmp_path / "x.mp3"
+    junk.write_bytes(b"junk")
+    assert isolate_jobs.unreadable_audio_reason(junk) is None
+
+
+@pytest.mark.parametrize(
+    ("error", "helps"),
+    [
+        ("Invalid data found when processing input", False),
+        ("Output file does not contain any stream", False),
+        ("Process exited before completion", True),
+        (None, True),
+    ],
+)
+def test_try_again_is_only_offered_when_it_can_work(error, helps):
+    assert isolate_jobs.retry_can_help(error) is helps
+
+
+def test_worker_persists_live_chunk_progress_into_status(jobs_dir: Path, monkeypatch):
+    import ui.isolate_jobs as jobs
+
+    audio = jobs_dir / "big.wav"
+    audio.write_bytes(b"x")
+    out = jobs_dir / "out"
+    out.mkdir()
+    observed_mid: dict = {}
+
+    def fake_separate(
+        *,
+        audio_path,
+        output_dir,
+        config,
+        on_progress,
+        on_stage_progress=None,
+        **kwargs,
+    ):
+        assert on_stage_progress is not None
+        on_progress("separate", "Separating tracks on Apple GPU (Metal)")
+        on_stage_progress("separate", 0.5, 10, 20, "separating")
+        observed_mid.update(read_status("chunk-job") or {})
+        dest = Path(output_dir) / "vocals.wav"
+        dest.write_bytes(b"v")
+        return {"vocals": dest}
+
+    monkeypatch.setattr("audio_to_tab.isolate.separate_stems", fake_separate)
+    monkeypatch.setattr("audio_to_tab.hardware.ensure_cuda_available", lambda *a, **k: None)
+    monkeypatch.setattr("audio_to_tab.hardware.get_desktop_probe", lambda: MagicMock())
+    monkeypatch.setattr("ui.media.cleanup_mix_artifacts", lambda *_a, **_k: None)
+    monkeypatch.setattr("ui.common.write_run_metadata", lambda *_a, **_k: None)
+
+    enqueue_job(
+        IsolateJobSpec(
+            id="chunk-job",
+            audio_path=str(audio),
+            output_dir=str(out),
+            title="Big Song",
+            audio_duration_sec=300.0,
+            created_at=time.time(),
+        )
+    )
+    jobs._execute_job("chunk-job")
+
+    assert observed_mid.get("stage_progress") == pytest.approx(0.5)
+    assert observed_mid.get("stage_units_done") == 10
+    assert observed_mid.get("stage_units_total") == 20
+    assert observed_mid.get("stage_phase") == "separating"
+    assert float(observed_mid.get("progress") or 0.0) > 0.35
+

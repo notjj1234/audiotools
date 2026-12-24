@@ -235,7 +235,7 @@ def test_a_pro_only_selection_is_reported_as_custom_not_silently_replaced():
 
 def test_outcome_cards_carry_stem_list_and_track_count():
     expected = {
-        "band": ("Vocals · Drums · Bass · Guitar", 4),
+        "band": ("Vocals · Drums · Bass · Lead & Rhythm guitar", 5),
         "karaoke": ("Vocals · Instrumental", 2),
         "guitar": ("Guitar", 1),
         "vocals": ("Vocals", 1),
@@ -477,7 +477,7 @@ def test_lite_outcome_picker_uses_card_keys_not_pro_track_picker():
     assert "**One track**" not in picker
     assert '"guitar"' not in picker.split("_render_custom_stem_grid")[0]
     assert '"vocals"' not in picker.split("_render_custom_stem_grid")[0]
-    assert "CUSTOM_STEM_TILE_ORDER" in grid
+    assert "PICK_TRACK_TILE_ORDER" in grid
     assert 'key=f"isolate_stem_pick_{stem_id}"' in source
     assert "icon=STEM_TILE_EMOJI" not in source
     assert "icon=OUTCOME_TILE_EMOJI" not in source
@@ -785,6 +785,7 @@ def test_lead_rhythm_and_guitar_focused_help_do_not_overclaim_the_split():
 
     assert "stay one Guitar track" in LEAD_RHYTHM_TOGGLE_HELP
     assert "high-versus-low cut" in LEAD_RHYTHM_TOGGLE_HELP
+    assert "higher line" in LEAD_RHYTHM_TOGGLE_HELP
 
     page = Path(__file__).resolve().parents[1] / "ui" / "pages" / "isolate.py"
     source = page.read_text(encoding="utf-8")
@@ -892,16 +893,16 @@ def test_tile_icons_are_markdown_data_uris_not_emoji():
         assert not any(ord(ch) > 127 for ch in md)
         assert "#f6ad49" in svg_body(md)
         selected = stem_icon_markdown(stem_id, selected=True)
-        assert "#192542" in svg_body(selected)
+        assert "#141416" in svg_body(selected)
         assert "#f6ad49" not in svg_body(selected)
     for card_id in OUTCOME_CARD_ORDER:
         md = outcome_icon_markdown(card_id)
         assert md.startswith("![")
         assert "data:image/svg+xml;base64," in md
         assert not any(ord(ch) > 127 for ch in md)
-        assert "#192542" in svg_body(outcome_icon_markdown(card_id, selected=True))
-    # Unselected icons on the light page are Tyrian blue, same as a selected icon.
-    assert "#192542" in svg_body(stem_icon_markdown("vocals", light=True))
+        assert "#141416" in svg_body(outcome_icon_markdown(card_id, selected=True))
+    # Unselected icons on the light page use dark ink, same as a selected icon.
+    assert "#141416" in svg_body(stem_icon_markdown("vocals", light=True))
     assert "#f6ad49" not in svg_body(stem_icon_markdown("vocals", light=True))
 
 
@@ -1661,7 +1662,10 @@ def test_enqueue_confirmed_job_opens_queue_with_loading_overlay():
     assert "def _scroll_main_to_top" in source
     assert "isolate_scroll_top_token" in source
     assert "_scroll_main_to_top(" in source
-    assert source.count("components.html") == 1
+    # One call site. Streamlit is dropping components.html, and the app installs
+    # whatever Streamlit is newest.
+    assert source.count("_scroll_main_to_top(isolate_scroll_top_token(") == 1
+    assert "components.html" not in source
     poll = source[
         source.find("def _poll_running_jobs") : source.find("def _queue_tab_fragment")
     ]
@@ -1913,7 +1917,7 @@ def test_infer_source_kind_explicit_wins():
 
 def test_format_source_title_and_caption():
     assert format_source_title("Party Wadokoni_", "youtube") == "YouTube · Party Wadokoni_"
-    assert format_source_title("Calm Like You", "file") == "File · Calm Like You"
+    assert format_source_title("Calm Like You", "file") == "Calm Like You"
     assert format_source_title("  ", "youtube") == "YouTube · tracks"
     assert format_source_caption("Party Wadokoni_", "youtube") == "**Party Wadokoni_** · YouTube"
     assert (
@@ -2950,6 +2954,162 @@ def test_running_progress_view_estimating_without_job_estimate():
     assert "estimating…" in view["eta_line"]
 
 
+def test_running_progress_view_prefers_measured_stage_progress_and_shows_chunks():
+    stages = isolation_stages_for_job(expects_guitar=True)
+    started = 1_000.0
+    view = running_progress_view(
+        {
+            "status": "running",
+            "stage": "separate",
+            "message": "Separating tracks on Apple GPU (Metal)",
+            "started_at": started,
+            "stage_started_at": started + 2.0,
+            "job_estimate_sec": 900.0,  # wildly high heuristic — must NOT pin bar at 3%
+            "estimate_confidence": "low",
+            "stages": list(stages),
+            "stage_progress": 0.5,
+            "stage_units_done": 20,
+            "stage_units_total": 40,
+            "stage_phase": "separating",
+            "audio_duration_sec": 300.0,
+        },
+        now=started + 42.0,
+    )
+    # 0.05 (ingest) + 0.5 * 0.80 (separate) = 0.45 / 1.09 ≈ 41.3%, NOT stuck at ~3-8%.
+    assert view["percent"] == pytest.approx(0.45 / 1.09, abs=0.01)
+    assert view["measured"] is True
+    assert not view["label"].startswith("~")
+    assert "20 of 40" in (view["activity_note"] or "")
+    assert "Apple GPU" in (view["hint"] or "")
+
+
+def test_running_progress_view_shows_loading_reassurance_before_first_chunk():
+    stages = isolation_stages_for_job(expects_guitar=True)
+    started = 1_000.0
+    view = running_progress_view(
+        {
+            "status": "running",
+            "stage": "separate",
+            "message": "Separating tracks on Apple GPU (Metal)",
+            "started_at": started,
+            "stage_started_at": started + 1.0,
+            "job_estimate_sec": None,
+            "stages": list(stages),
+            "stage_progress": 0.0,
+            "stage_phase": "loading",
+            "audio_duration_sec": 360.0,
+        },
+        now=started + 5.0,
+    )
+    assert "Loading" in (view["activity_note"] or "")
+
+
+def test_draft_tab_job_overlays_uses_live_progress_when_now_provided():
+    from ui.isolate_state import draft_tab_job_overlays
+
+    stages = list(isolation_stages_for_job(expects_guitar=True))
+    overlays = draft_tab_job_overlays(
+        [
+            {
+                "id": "j-live",
+                "status": "running",
+                "stage": "separate",
+                "progress": 0.04,  # stale low progress written at stage start
+                "started_at": 100.0,
+                "stage_started_at": 100.0,
+                "job_estimate_sec": 100.0,
+                "stages": stages,
+                "title": "Big Song",
+                "origin_tab": "__new__:abc",
+            }
+        ],
+        now=140.0,
+    )
+    assert overlays["__new__:abc"]["progress"] > 0.35
+
+
+def test_pick_track_tiles_include_lead_and_rhythm_guitar_with_icons():
+    from ui.isolate_state import PICK_TRACK_TILE_LABELS, PICK_TRACK_TILE_ORDER
+
+    assert "lead_guitar" in PICK_TRACK_TILE_ORDER
+    assert "rhythm_guitar" in PICK_TRACK_TILE_ORDER
+    assert "guitar" not in PICK_TRACK_TILE_ORDER
+    assert PICK_TRACK_TILE_LABELS["lead_guitar"] == "Lead guitar"
+    assert PICK_TRACK_TILE_LABELS["rhythm_guitar"] == "Rhythm guitar"
+    for tile_id in PICK_TRACK_TILE_ORDER:
+        md = stem_icon_markdown(tile_id)
+        assert md.startswith("![")
+        assert "data:image/svg+xml;base64," in md
+
+
+def test_toggle_guitar_part_tile_one_guitar_unselects_lead_and_disables_split():
+    from ui.isolate_state import (
+        ISOLATE_LEAD_GUITAR_KEY,
+        ISOLATE_RHYTHM_GUITAR_KEY,
+        guitar_split_tile_states,
+        sync_guitar_tiles_for_outcome,
+        toggle_guitar_part_tile,
+    )
+
+    session: dict = {}
+    band = resolve_outcome_card("band", roformer_available=True)
+    # Default when guitar is on: both Lead and Rhythm are selected.
+    assert guitar_split_tile_states(session, guitar_selected=True) == (True, True)
+    sync_guitar_tiles_for_outcome(session, "band")
+    assert session[ISOLATE_LEAD_GUITAR_KEY] is True
+    assert session[ISOLATE_RHYTHM_GUITAR_KEY] is True
+    assert session["isolate_lead_rhythm"] is True
+
+    # Song only has one guitar → unselect Lead, keep Rhythm only.
+    after_unselect_lead = toggle_guitar_part_tile(
+        session,
+        "lead_guitar",
+        band,
+        roformer_available=True,
+    )
+    assert "guitar" in custom_stems_from_options(after_unselect_lead)
+    assert session[ISOLATE_LEAD_GUITAR_KEY] is False
+    assert session[ISOLATE_RHYTHM_GUITAR_KEY] is True
+    assert session["isolate_lead_rhythm"] is False
+
+    # Re-selecting Lead restores Lead + Rhythm split.
+    after_reselect_lead = toggle_guitar_part_tile(
+        session,
+        "lead_guitar",
+        after_unselect_lead,
+        roformer_available=True,
+    )
+    assert "guitar" in custom_stems_from_options(after_reselect_lead)
+    assert session[ISOLATE_LEAD_GUITAR_KEY] is True
+    assert session[ISOLATE_RHYTHM_GUITAR_KEY] is True
+    assert session["isolate_lead_rhythm"] is True
+
+    # Unselecting both Lead and Rhythm removes guitar completely.
+    no_lead = toggle_guitar_part_tile(
+        session, "lead_guitar", after_reselect_lead, roformer_available=True
+    )
+    no_guitar = toggle_guitar_part_tile(
+        session, "rhythm_guitar", no_lead, roformer_available=True
+    )
+    assert "guitar" not in custom_stems_from_options(no_guitar)
+    assert session[ISOLATE_LEAD_GUITAR_KEY] is False
+    assert session[ISOLATE_RHYTHM_GUITAR_KEY] is False
+    assert session["isolate_lead_rhythm"] is False
+
+    # Clicking Rhythm from karaoke exits karaoke and picks Rhythm-only (no split).
+    karaoke = resolve_outcome_card("karaoke", roformer_available=True)
+    sync_guitar_tiles_for_outcome(session, "karaoke")
+    rhythm_only = toggle_guitar_part_tile(
+        session, "rhythm_guitar", karaoke, roformer_available=True
+    )
+    assert custom_stems_from_options(rhythm_only) == ["guitar"]
+    assert session[ISOLATE_LEAD_GUITAR_KEY] is False
+    assert session[ISOLATE_RHYTHM_GUITAR_KEY] is True
+    assert session["isolate_lead_rhythm"] is False
+
+
+
+
 def test_should_auto_apply_job_respects_pin():
     assert should_auto_apply_job(None, "job-a") is True
     assert should_auto_apply_job("latest", "job-a") is True
@@ -3052,7 +3212,7 @@ def test_listening_picker_uses_moises_top_strip_not_inline_buttons():
     assert "Open mixes" not in picker
     assert "mix_tab_focus_" not in picker
     assert '"Change mix"' not in picker
-    assert 'label="Listening to"' in picker
+    assert 'label="Song name"' in picker
     assert "_render_moises_tab_strip" in source
     assert "st.tabs(" not in source[source.find("def main") :]
     assert "mix_tabs(" in source
@@ -3065,7 +3225,7 @@ def test_listening_switcher_renames_current_mix_from_editable_name():
     page = Path(__file__).resolve().parents[1] / "ui" / "pages" / "isolate.py"
     source = page.read_text(encoding="utf-8")
     switcher = source[source.find("def _render_listening_switcher") : source.find("def _has_source_for_job")]
-    assert 'label="Listening to"' in switcher
+    assert 'label="Song name"' in switcher
     assert 'key="isolate_listen_name"' in switcher
     assert "on_change=_rename_listen_run" in switcher
     assert "def _rename_listen_run" in source
@@ -3199,7 +3359,7 @@ def test_delete_confirm_first_click_is_labeled_as_arming():
     ]
     assert arm in confirm
     assert arm in pair
-    assert source.count('confirm_label="Delete from disk"') == 3
+    assert source.count('confirm_label="Move to Deleted"') == 3
 
 
 def test_home_queue_is_floating_panel_not_bottom_section():
@@ -3289,11 +3449,11 @@ def test_home_queue_is_floating_panel_not_bottom_section():
     assert title_at != -1 and cols_at != -1 and title_at < cols_at
     assert "[4, *([1] * n_actions)]" not in queue_row
     armed = queue_row.find("delete_finished_{job_id}__confirm")
-    mixer = queue_row.find("Open in Mixer")
+    mixer = queue_row.find("Open in mixer")
     assert armed != -1 and mixer != -1 and armed < mixer
     assert "return" in queue_row[armed:mixer]
     assert "_queue_confirm_pair(" in queue_row
-    assert "Open in Mixer" in queue_row
+    assert "Open in mixer" in queue_row
     assert "pause_job_" in queue_row
     assert "isolate_stop_ask_" in queue_row
     assert "delete_finished_" in queue_row
@@ -3471,8 +3631,8 @@ def test_mixer_builds_current_mix_on_save_click():
     assert "_build_current_mix(" in panel
     assert 'key="isolate_save_mix"' in panel
     assert "Alt+Tab" in panel
-    assert "overwrites a same-named" in panel
-    assert "Save current mix includes mute, solo, levels, pan, master, and Speed & Key" in panel
+    assert "overwrites" not in panel
+    assert "Save current mix keeps your mute, solo, levels, pan and Speed & Key" in panel
     assert "playback_rate" in panel
     assert "playback_semitones" in panel
     assert "apply_playback_transform" in source
@@ -4332,9 +4492,9 @@ def test_light_and_dark_themes_use_the_same_two_hues():
     light = state.build_theme_css_vars({state.THEME_MODE_KEY: "light", state.THEME_PRESET_KEY: "tyrian"})
     assert "color-scheme: dark" in dark
     assert "color-scheme: light" in light
-    assert "#192542" in dark and "#f6ad49" in dark
-    assert "#FFF6DC" in light and "#FFFFFF" in light
-    assert "#192542" in light and "#f6ad49" in light
+    assert "#1C1C1E" in dark and "#f6ad49" in dark
+    assert "#F5F5F7" in light and "#FFFFFF" in light
+    assert "#1D1D1F" in light and "#f6ad49" in light
     for css in (dark, light):
         assert 'button[kind="primary"]:disabled' in css
         assert '[data-testid="stBaseButton-primary"]:disabled' in css
@@ -4362,7 +4522,6 @@ def test_theme_widgets_use_zero_arg_persist_callback():
     assert 'subheader("🎨 Theme")' not in app
     assert "_render_custom_colors" not in page
     assert "Use default colors" not in page
-    assert "The palette is dark Tyrian blue and yellow-orange." in page
 
 
 def _open_runs(tmp_path: Path, count: int) -> tuple[dict, list[str]]:
@@ -4634,3 +4793,617 @@ def test_mix_tab_has_no_stale_new_file_caption():
         encoding="utf-8"
     )
     assert "New file selected. Mixer still shows the chosen run" not in source
+
+
+def test_mixer_peaks_are_computed_in_parallel(monkeypatch, tmp_path):
+    """Opening a song computes every stem's peaks at once (0.74 s → 0.25 s for six stems)."""
+    import threading
+
+    import ui.pages.isolate as isolate_page
+
+    barrier = threading.Barrier(3, timeout=5)
+
+    def fake_peaks(path, *, num_points=512):
+        barrier.wait()
+        return [float(len(path.name))]
+
+    monkeypatch.setattr(isolate_page, "_stem_waveform_peaks", fake_peaks)
+    paths = {name: tmp_path / f"{name}.wav" for name in ("bass", "drums", "vocals")}
+    assert isolate_page._stem_waveform_peaks_many(paths) == {
+        "bass": [8.0],
+        "drums": [9.0],
+        "vocals": [10.0],
+    }
+
+
+def test_home_and_isolation_prewarm_the_hardware_probe(monkeypatch):
+    import inspect
+
+    import ui.pages.home as home_page
+    import ui.pages.isolate as isolate_page
+
+    for module in (home_page, isolate_page):
+        assert "prewarm_desktop_probe()" in inspect.getsource(module.main), module.__name__
+
+
+def test_mixer_decode_cache_budget_follows_installed_ram():
+    """Decoded stems are ~0.5 GB per 4-min song: keep none on 8 GB Macs (Demucs needs
+    the room), about one extra song on 16 GB, two on 32 GB."""
+    from ui.isolate_state import mixer_decode_cache_mb
+
+    assert mixer_decode_cache_mb(None) == 0
+    assert mixer_decode_cache_mb(8.0) == 0
+    assert mixer_decode_cache_mb(11.9) == 0
+    assert mixer_decode_cache_mb(16.0) == 1280
+    assert mixer_decode_cache_mb(24.0) == 1280
+    assert mixer_decode_cache_mb(32.0) == 2048
+    assert mixer_decode_cache_mb(64.0) == 2048
+
+
+def test_live_mixer_passes_the_decode_cache_budget():
+    text = (Path(__file__).resolve().parents[1] / "ui" / "pages" / "isolate.py").read_text(encoding="utf-8")
+    call = text[text.find("    return stem_mixer(") :]
+    call = call[: call.find("\n    )\n")]
+    assert "decode_cache_mb=mixer_decode_cache_mb(probe_ram_gb())" in call
+    init = (Path(__file__).resolve().parents[1] / "ui" / "stem_mixer_component" / "__init__.py").read_text(encoding="utf-8")
+    assert "decode_cache_mb: int = 0" in init
+    assert "decodeCacheMb=max(0, int(decode_cache_mb))" in init
+
+
+def test_isolation_keeps_stem_bytes_only_when_ram_allows():
+    text = (Path(__file__).resolve().parents[1] / "ui" / "pages" / "isolate.py").read_text(encoding="utf-8")
+    assert "register_mixer_media(\n        mixer_stem_paths, keep_bytes=mixer_decode_cache_mb(probe_ram_gb()) > 0\n    )" in text
+
+
+def test_opening_a_song_leaves_the_new_tab_unselected_on_the_next_run():
+    """The saved state, written just before the song opened, put the New tab back as
+    the selected one. It then took the song's name and looked like a second copy."""
+    from ui.isolate_state import (
+        SHELL_TAB_KEY,
+        apply_shell_view,
+        apply_stored_isolate_ui_state,
+        draft_tab_title,
+        isolate_ui_state_payload,
+        open_mix_shell,
+        open_new_draft_tab,
+        queue_reopen_output_name,
+        save_active_draft_source,
+    )
+
+    session: dict = {}
+    draft = open_new_draft_tab(session, fresh=True)
+    apply_shell_view(session)
+    save_active_draft_source(session)
+    queue_reopen_output_name(session, "Song A")
+    saved = isolate_ui_state_payload(session)
+    open_mix_shell(session)
+
+    apply_stored_isolate_ui_state(session, saved)
+    assert apply_shell_view(session) == "mix"
+    assert session.get(SHELL_TAB_KEY) != draft
+    assert draft_tab_title(session, draft) == "New"
+    save_active_draft_source(session)
+    assert draft_tab_title(session, draft) == "New"
+
+
+def test_a_new_session_still_restores_its_selected_new_tab():
+    from ui.isolate_state import SHELL_TAB_KEY, apply_stored_isolate_ui_state
+
+    saved = {"shell_view": "home", "shell_tab": "__new__:abc", "open_mix_tabs": ["__new__:abc"]}
+    session: dict = {}
+    apply_stored_isolate_ui_state(session, saved)
+    assert session[SHELL_TAB_KEY] == "__new__:abc"
+    # A state file already saved with the mix-up must not bring it back.
+    mixed: dict = {}
+    apply_stored_isolate_ui_state(mixed, {**saved, "shell_view": "mix"})
+    assert SHELL_TAB_KEY not in mixed
+
+
+def test_strip_home_opens_the_home_page_not_a_new_tab():
+    source = (Path(__file__).resolve().parents[1] / "ui" / "pages" / "isolate.py").read_text(encoding="utf-8")
+    branch = source.split('    if action == "home":\n', 1)[1].split('    elif action == "plus":', 1)[0]
+    assert 'st.switch_page(str(Path(__file__).with_name("home.py")))' in branch
+    assert "open_home_shell" not in branch
+    # A half-filled New tab is kept for when the user comes back.
+    assert branch.find("save_active_draft_source(") < branch.find("st.switch_page(")
+
+
+def test_song_opened_from_home_is_named_before_rename_and_delete_show(monkeypatch):
+    """Delete run acts on the open song, so the box beside it must never show the
+    last one: opening B from Home used to leave A's name there for good."""
+    from streamlit.testing.v1 import AppTest
+    from ui.pages import isolate as page
+
+    titles = {"/runs/a": "Song A", "/runs/b": "Song B"}
+    shown: list[tuple[str, str]] = []
+
+    def apply_row(row, *, viewing_mode, reopen_name):
+        page.st.session_state.update(
+            isolate_run_dir=row["run_dir"],
+            isolate_base_name=row["title"],
+            isolate_listen_applied_dir=row["run_dir"],
+        )
+        return True
+
+    def confirm(*_args, **_kwargs):
+        state = page.st.session_state
+        shown.append((state[page.LISTEN_PICKER_KEY], state["isolate_listen_name"]))
+        return False
+
+    monkeypatch.setattr(page, "_apply_library_row", apply_row)
+    monkeypatch.setattr(page, "_confirm_button", confirm)
+    monkeypatch.setattr(page, "_persist_isolate_ui_state", lambda: None)
+    monkeypatch.setattr(
+        page,
+        "open_mix_tabs_for_session",
+        lambda *_args, **_kwargs: list(titles),
+    )
+
+    def script():
+        from ui.pages import isolate
+
+        rows = [
+            {"run_dir": "/runs/a", "title": "Song A"},
+            {"run_dir": "/runs/b", "title": "Song B"},
+        ]
+        isolate._render_listening_switcher(None, rows)
+
+    at = AppTest.from_function(script)
+    for run_dir in ("/runs/a", "/runs/b", "/runs/a"):
+        # What home.open_saved_run leaves behind.
+        at.session_state["isolate_run_dir"] = run_dir
+        at.session_state[page.LISTEN_PICKER_NEXT_KEY] = run_dir
+        if "isolate_listen_applied_dir" in at.session_state:
+            del at.session_state["isolate_listen_applied_dir"]
+        at.run()
+        assert not at.exception
+        assert at.text_input(key="isolate_listen_name").value == titles[run_dir]
+        # Song options may first open long after this run, and a box drawn then
+        # shows only what the latest run sent it: it came up blank.
+        at.run()
+        box = at.text_input(key="isolate_listen_name").proto
+        assert box.set_value and box.value == titles[run_dir]
+    assert shown
+    assert all(titles[run_dir] == name for run_dir, name in shown), shown
+
+
+def test_pages_are_declared_before_the_lite_pro_switch_is_drawn():
+    """Until st.navigation runs, Streamlit gives widgets the page's identity, not the
+    app's. The Lite / Pro switch changed identity on the first page change, reset to
+    Lite, and Lite was then saved over the user's Pro."""
+    app = (Path(__file__).resolve().parents[1] / "ui" / "app.py").read_text(encoding="utf-8")
+    assert app.count("pg = st.navigation(_nav)") == 1
+    assert app.find("pg = st.navigation(_nav)") < app.find("st.sidebar.radio(")
+
+
+def test_a_full_disk_does_not_break_the_player(tmp_path, monkeypatch):
+    """Muting a track saves it; when that failed the player became a Python error."""
+    from ui.pages import isolate as page
+
+    toasts: list[str] = []
+    session: dict = {}
+    monkeypatch.setattr(page.st, "session_state", session)
+    monkeypatch.setattr(page.st, "toast", lambda text, **_kw: toasts.append(text))
+
+    def full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    real_save = page.save_project
+    monkeypatch.setattr(page, "save_project", full)
+    assert page._persist_project_from_mixer(tmp_path, {"muted": {"bass": True}}) is False
+    assert page._persist_project_from_mixer(tmp_path, {"muted": {"bass": False}}) is False
+    assert len(toasts) == 1 and "save" in toasts[0]
+
+    monkeypatch.setattr(page, "save_project", real_save)
+    assert page._persist_project_from_mixer(tmp_path, {"muted": {"bass": True}}) is True
+    monkeypatch.setattr(page, "save_project", full)
+    page._persist_project_from_mixer(tmp_path, {"muted": {"bass": False}})
+    assert len(toasts) == 2
+
+
+def test_a_lost_user_id_is_recovered_from_the_songs(tmp_path: Path):
+    """With a new id, the next separation hid every song made under the old one."""
+    import json
+
+    from ui.isolate_state import load_persist_isolate_user_id
+
+    for name, owner, made in (("a", "old", 10.0), ("b", "mine", 20.0), ("c", "", 30.0)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "meta.json").write_text(
+            json.dumps({"page": "isolate", "owner": owner, "created_at": made}), encoding="utf-8"
+        )
+    (tmp_path / "bad").mkdir()
+    (tmp_path / "bad" / "meta.json").write_text("{", encoding="utf-8")
+    path = tmp_path / "isolate_user_id"
+
+    assert load_persist_isolate_user_id({}, path) == "mine"
+    assert path.read_text(encoding="utf-8") == "mine"
+    # A crash part-way through writing leaves the file empty.
+    path.write_text("", encoding="utf-8")
+    assert load_persist_isolate_user_id({}, path) == "mine"
+    # An id that is already known always wins.
+    path.write_text("other", encoding="utf-8")
+    assert load_persist_isolate_user_id({}, path) == "other"
+
+
+def test_a_failed_export_says_what_to_do(tmp_path: Path):
+    """An unwritable folder showed a Python error, or blamed the mix."""
+    from ui.pages.isolate import _export_problem
+
+    assert "Choose another folder" in _export_problem(
+        PermissionError(13, "Permission denied", "/Volumes/USB/x.wav"), tmp_path
+    )
+    assert "disk is full" in _export_problem(OSError(28, "No space left on device"), tmp_path)
+    other = _export_problem(RuntimeError("mix export was not written"), tmp_path)
+    assert other.startswith("Could not save") and "mix export was not written" in other
+
+
+@pytest.mark.parametrize("new_id", ["job2", None])
+def test_try_again_redraws_the_whole_page(monkeypatch, new_id):
+    """Redrawing only the card left no sign that the retry had started."""
+    from ui.pages import isolate as page
+
+    session: dict = {}
+    reruns: list[dict] = []
+    monkeypatch.setattr(page.st, "session_state", session)
+    monkeypatch.setattr(page.st, "rerun", lambda **kw: reruns.append(kw))
+    monkeypatch.setattr(page, "requeue_job", lambda _job_id: new_id)
+    monkeypatch.setattr(page, "ensure_worker_started", lambda: None)
+    page._retry_failed_job("job1")
+    assert reruns == [{}]
+    assert ("isolate_flash" in session) is (new_id is None)
+
+
+def test_the_library_menu_opens_a_song_and_empties_itself(monkeypatch):
+    """Emptying it after it was drawn made every pick an error page."""
+    from streamlit.testing.v1 import AppTest
+    from ui.pages import isolate as page
+
+    opened: list[str] = []
+    monkeypatch.setattr(page, "apply_listen_picker_pending", lambda _session: None)
+    monkeypatch.setattr(page, "_focus_mix_tab", lambda _rows, run_dir: opened.append(run_dir))
+    monkeypatch.setattr(page, "_rerun_scroll_top", lambda: None)
+
+    def app():
+        import streamlit as st
+        from ui.pages import isolate as page
+
+        for key in ("isolate_run_dir", "isolate_listen_applied_dir", page.LISTEN_PICKER_KEY):
+            st.session_state[key] = "/songs/a"
+        page._render_listening_switcher(
+            "me", [{"run_dir": "/songs/a", "title": "A"}, {"run_dir": "/songs/b", "title": "B"}]
+        )
+
+    at = AppTest.from_function(app).run()
+    assert not at.exception
+    at.selectbox(key="isolate_open_mix_from_library").set_value("/songs/b").run()
+    assert not at.exception
+    assert opened == ["/songs/b"]
+
+
+def test_quick_debleed_works_and_says_so(tmp_path: Path, monkeypatch):
+    """It rewrote the guitar, then failed setting its own checkbox."""
+    from types import SimpleNamespace
+
+    from streamlit.testing.v1 import AppTest
+    from ui.pages import isolate as page
+
+    for name in ("guitar", "bass"):
+        (tmp_path / f"{name}.wav").write_bytes(b"RIFF")
+    calls: list[dict] = []
+
+    def fake(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(ok=True, message="Guitar updated.", artifact_updates={})
+
+    monkeypatch.setattr(page, "apply_mixer_guitar_fixup", fake)
+    monkeypatch.setattr(page, "invalidate_mixer_playback", lambda _session: None)
+    monkeypatch.setenv("QUICK_DEBLEED_TEST_DIR", str(tmp_path))
+
+    def app():
+        import os
+        from pathlib import Path
+
+        from ui.pages import isolate as page
+
+        run = Path(os.environ["QUICK_DEBLEED_TEST_DIR"])
+        stems = {name: run / f"{name}.wav" for name in ("guitar", "bass")}
+        page._render_guitar_fixup_panel(stems, run, {}, {}, framed=False)
+
+    at = AppTest.from_function(app).run()
+    next(b for b in at.button if b.label == "Quick de-bleed").click().run()
+    assert not at.exception
+    assert len(calls) == 1 and calls[0]["sub_bass_debleed"] is True
+    assert at.checkbox[0].value is True
+    assert at.session_state["isolate_flash"] == "Guitar updated."
+
+
+def test_bulk_delete_warns_in_the_open_before_taking_songs(monkeypatch):
+    """It read like clearing a list, and the songs went with it."""
+    from streamlit.testing.v1 import AppTest
+    from ui.pages import isolate as page
+
+    done = [{"id": str(n), "status": "succeeded", "run_dir": f"/songs/{n}"} for n in range(2)]
+    asked: list[list[dict]] = []
+    monkeypatch.setattr(page, "ensure_worker_started", lambda: None)
+    monkeypatch.setattr(page, "list_jobs", lambda **_k: done)
+    monkeypatch.setattr(page, "jobs_visible_in_queue", lambda jobs: jobs)
+    monkeypatch.setattr(page, "_render_queue_job_row", lambda *_a, **_k: None)
+    monkeypatch.setattr(page, "_request_queue_delete", lambda jobs: asked.append(jobs))
+
+    def app():
+        from ui.pages import isolate as page
+
+        page._render_job_queue_panel()
+
+    at = AppTest.from_function(app).run()
+    assert not at.caption
+    at.button[0].click().run()
+    assert not at.exception and not asked
+    assert "takes 2 songs out of your library" in at.caption[0].value
+    next(b for b in at.button if b.label == "Delete 2 songs").click().run()
+    assert asked == [done]
+
+
+@pytest.mark.parametrize(
+    ("message", "shown"),
+    [
+        (
+            "Split into Lead and Rhythm by centered versus wide placement in the mix. "
+            "Lead found at 0:00–0:24.",
+            "Split into Lead and Rhythm. Lead found at 0:00–0:24.",
+        ),
+        (
+            "Two guitar parts were found and split (by the guitar's playing style). It wasn't certain.",
+            "Two guitar parts were found and split. It wasn't certain.",
+        ),
+        ("Only one guitar part was found.", "Only one guitar part was found."),
+    ],
+)
+def test_the_guitar_split_message_leaves_out_the_method(message: str, shown: str):
+    from ui.isolate_state import guitar_split_notice
+
+    notice = guitar_split_notice(
+        {"outcome": "split", "method": "midside", "reason_code": "split", "user_message": message}
+    )
+    assert notice is not None and notice["text"] == shown
+
+
+_BASS_HEAVY = {
+    "flagged": True,
+    "low_band_energy_share": 0.91,
+    "reason": "RMS energy share 0.91 (>= floor 0.65) — see eval/lead_rhythm/README.md",
+}
+
+
+def _shown_text(at) -> str:
+    parts = [c.value for c in at.caption] + [i.value for i in at.info] + [m.value for m in at.markdown]
+    return "\n".join(str(p) for p in parts)
+
+
+@pytest.mark.parametrize("pro", [False, True])
+@pytest.mark.parametrize("has_bass", [False, True])
+def test_a_bass_heavy_guitar_leaves_more_tools_closed(tmp_path: Path, monkeypatch, pro, has_bass):
+    """A first song opened a panel of engine terms on its own, and Pro read out a repo path."""
+    from streamlit.testing.v1 import AppTest
+
+    names = ["vocals", "guitar"] + (["bass"] if has_bass else [])
+    for name in names:
+        (tmp_path / f"{name}.wav").write_bytes(b"RIFF")
+    monkeypatch.setenv("BASS_HEAVY_TEST_DIR", str(tmp_path))
+    monkeypatch.setenv("BASS_HEAVY_TEST_PRO", "1" if pro else "")
+    monkeypatch.setenv("BASS_HEAVY_TEST_STEMS", ",".join(names))
+
+    def app():
+        import os
+        from pathlib import Path
+
+        from tests.test_isolate_state import _BASS_HEAVY
+        from ui.pages import isolate as page
+
+        run = Path(os.environ["BASS_HEAVY_TEST_DIR"])
+        stems = {n: run / f"{n}.wav" for n in os.environ["BASS_HEAVY_TEST_STEMS"].split(",")}
+        page._render_mix_tools(
+            stems, run_dir=run, artifacts_map={}, bass_bleed=_BASS_HEAVY,
+            pro=bool(os.environ["BASS_HEAVY_TEST_PRO"]),
+        )
+
+    at = AppTest.from_function(app).run()
+    assert not at.exception
+    assert at.session_state[page_mix_tool_key()] is None
+    shown = _shown_text(at)
+    for jargon in ("eval/", "README", "RMS", "floor", "Demucs"):
+        assert jargon not in shown
+    # Only point at Guitar tools when it can do something: de-bleed needs a bass track.
+    assert ("Guitar tools" in shown) is has_bass
+    if has_bass and pro:
+        assert "0.91" in shown
+
+
+def page_mix_tool_key() -> str:
+    from ui.pages import isolate as page
+
+    return page.MIX_TOOL_KEY
+
+
+@pytest.mark.parametrize("pro", [False, True])
+def test_guitar_tools_never_suggest_a_fix_that_is_switched_off(tmp_path: Path, monkeypatch, pro):
+    """It said "Try Quick de-bleed below" over a greyed-out Quick de-bleed."""
+    from streamlit.testing.v1 import AppTest
+
+    for name in ("vocals", "guitar"):
+        (tmp_path / f"{name}.wav").write_bytes(b"RIFF")
+    monkeypatch.setenv("NO_BASS_TEST_DIR", str(tmp_path))
+
+    def app():
+        import os
+        from pathlib import Path
+
+        import streamlit as st
+
+        from tests.test_isolate_state import _BASS_HEAVY
+        from ui.isolate_state import UI_MODE_KEY
+        from ui.pages import isolate as page
+
+        st.session_state.setdefault(UI_MODE_KEY, os.environ.get("NO_BASS_TEST_MODE", "Lite"))
+        run = Path(os.environ["NO_BASS_TEST_DIR"])
+        stems = {n: run / f"{n}.wav" for n in ("vocals", "guitar")}
+        page._render_guitar_fixup_panel(stems, run, {}, _BASS_HEAVY, framed=False)
+
+    monkeypatch.setenv("NO_BASS_TEST_MODE", "Pro" if pro else "Lite")
+    at = AppTest.from_function(app).run()
+    assert not at.exception
+    shown = _shown_text(at)
+    assert "Quick de-bleed" not in shown
+    assert next(b for b in at.button if b.label == "Quick de-bleed").disabled
+    assert "guitar_original.wav" not in shown
+    assert ("Drop C" in shown) is pro
+
+
+@pytest.mark.parametrize("saved", [None, ["vocals_demucs", "guitar_demucs_6s"]])
+def test_a_first_visit_starts_on_the_highlighted_default_card(monkeypatch, saved):
+    """New users saw two unselected cards, and Separate gave only vocals and guitar."""
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("FIRST_PICK_SAVED", ",".join(saved or []))
+
+    def app():
+        import os
+
+        import streamlit as st
+
+        from ui.pages import isolate as page
+
+        saved = [s for s in os.environ["FIRST_PICK_SAVED"].split(",") if s]
+        if saved and "seeded" not in st.session_state:
+            st.session_state["seeded"] = True
+            st.session_state["isolate_track_options"] = saved
+        page._init_track_picker_session(prefer_roformer=False)
+
+    at = AppTest.from_function(app).run()
+    assert not at.exception
+    from ui.isolate_state import DEFAULT_OUTCOME_CARD, outcome_card_for_options
+
+    options = at.session_state["isolate_track_options"]
+    if saved:
+        assert options == saved
+    else:
+        assert outcome_card_for_options(
+            options, roformer_available=False, prefer_roformer=False
+        ) == DEFAULT_OUTCOME_CARD
+
+
+@pytest.mark.parametrize("pro", [False, True])
+def test_song_studio_is_a_pro_tool(tmp_path: Path, monkeypatch, pro):
+    """In Lite it opened a wall of studio terms: buses, clips, volume points."""
+    from streamlit.testing.v1 import AppTest
+
+    for name in ("vocals", "guitar"):
+        (tmp_path / f"{name}.wav").write_bytes(b"RIFF")
+    monkeypatch.setenv("STUDIO_TEST_DIR", str(tmp_path))
+    monkeypatch.setenv("STUDIO_TEST_PRO", "1" if pro else "")
+
+    def app():
+        import os
+        from pathlib import Path
+
+        from ui.pages import isolate as page
+
+        run = Path(os.environ["STUDIO_TEST_DIR"])
+        stems = {n: run / f"{n}.wav" for n in ("vocals", "guitar")}
+        page._render_mix_tools(
+            stems, run_dir=run, artifacts_map={}, bass_bleed={},
+            pro=bool(os.environ["STUDIO_TEST_PRO"]),
+        )
+
+    at = AppTest.from_function(app).run()
+    assert not at.exception
+    tools = at.get("button_group")[0].proto.options
+    labels = [option.content for option in tools]
+    assert ("Song studio" in labels) is pro
+    assert "Guitar tools" in labels and "Add tracks" in labels
+
+
+def test_refresh_is_a_pro_button():
+    """A first-time user read a Refresh button as "this app needs refreshing"."""
+    source = (Path(__file__).resolve().parents[1] / "ui" / "pages" / "isolate.py").read_text(
+        encoding="utf-8"
+    )
+    chrome = source[source.find('with st.container(key="isolate_sticky_chrome"):') :]
+    chrome = chrome[: chrome.find("_mount_job_poll()")]
+    refresh = chrome.find('key="isolate_refresh"')
+    assert -1 < chrome.rfind("if pro", 0, refresh)
+
+
+def test_a_dismissed_failure_stays_dismissed_after_the_app_reopens():
+    """Dismiss lived only in memory, so the same red box came back on every launch."""
+    from ui.isolate_state import DISMISSED_JOB_IDS_KEY
+
+    import json
+
+    before: dict = {}
+    dismiss_failed_job(before, "job-broken")
+    stored = json.loads(json.dumps(isolate_ui_state_payload(before)))
+
+    reopened: dict = {}
+    apply_stored_isolate_ui_state(reopened, stored)
+    assert reopened[DISMISSED_JOB_IDS_KEY] == ["job-broken"]
+
+
+def test_remembered_dismissals_stay_a_short_list():
+    from ui.isolate_state import DISMISSED_JOB_IDS_KEY
+
+    session: dict = {}
+    for n in range(30):
+        dismiss_failed_job(session, f"job-{n}")
+    assert session[DISMISSED_JOB_IDS_KEY] == [f"job-{n}" for n in range(10, 30)]
+
+
+@pytest.mark.parametrize(
+    ("error", "retry_shown"),
+    [("Invalid data found when processing input", False), ("Process exited before completion", True)],
+)
+def test_a_broken_file_failure_does_not_offer_try_again(error, retry_shown):
+    """Retrying a damaged file can only fail the same way."""
+    from streamlit.testing.v1 import AppTest
+
+    def app():
+        import os
+
+        from ui.pages import isolate as page
+
+        page._render_failed_strip({"id": "job-1", "error": os.environ["STRIP_ERROR"]})
+
+    import os
+
+    os.environ["STRIP_ERROR"] = error
+    try:
+        at = AppTest.from_function(app).run()
+    finally:
+        os.environ.pop("STRIP_ERROR", None)
+    assert not at.exception
+    labels = [b.label for b in at.button]
+    assert ("Try again" in labels) is retry_shown
+    assert "Dismiss" in labels
+
+
+@pytest.mark.skipif(__import__("shutil").which("ffmpeg") is None, reason="needs ffmpeg")
+def test_the_setup_screen_says_a_broken_file_cannot_be_read(tmp_path: Path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    junk = tmp_path / "Broken Song.mp3"
+    junk.write_bytes(b"this is not audio")
+    monkeypatch.setenv("SETUP_JUNK", str(junk))
+
+    def app():
+        import os
+        from pathlib import Path
+
+        from ui.pages import isolate as page
+
+        page._render_region_controls(Path(os.environ["SETUP_JUNK"]))
+
+    at = AppTest.from_function(app).run()
+    assert not at.exception
+    assert any("could not be read" in e.value for e in at.error)
+    assert not any("Length unknown" in c.value for c in at.caption)

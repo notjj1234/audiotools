@@ -67,11 +67,13 @@ def stem_mixer(
     analysis: dict[str, Any] | None = None,
     tab: dict[str, Any] | None = None,
     initial_loop: dict[str, float] | None = None,
+    practice_edits: dict[str, Any] | None = None,
     count_in_bars: int = 0,
     initial_rate: float = 1.0,
     initial_semitones: int = 0,
     stem_trims: dict[str, Any] | None = None,
     seek_sec: float | None = None,
+    decode_cache_mb: int = 0,
     key: str | None = None,
 ) -> dict[str, Any] | None:
     """
@@ -98,8 +100,11 @@ def stem_mixer(
     the practice tab JSON. Both are plain JSON values; empty tabs are hidden.
 
     ``initial_loop`` (optional): ``{start, end}`` seconds for the A/B loop.
+    ``practice_edits`` (optional): the user's own chord names, section names,
+    lyrics and tab, as ``{group: {start time: text}}``.
     ``count_in_bars``: 0, 1, or 2 bars of clicks before playback starts.
     ``initial_rate`` / ``initial_semitones`` restore practice speed and key.
+    ``decode_cache_mb``: memory for keeping decoded stems across remounts (0 = off).
 
     Returns the latest control state from the browser, e.g.
     ``{volumesDb, pan, muted, soloed, masterVolumeDb, metronomeOptions?}``,
@@ -127,11 +132,13 @@ def stem_mixer(
         analysis=analysis or {},
         tab=tab or {},
         initialLoop=initial_loop or {},
+        practiceEdits=practice_edits or {},
         countInBars=max(0, min(2, int(count_in_bars or 0))),
         initialRate=float(initial_rate or 1.0),
         initialSemitones=int(initial_semitones or 0),
         stemTrims=stem_trims or {},
         seekSec=None if seek_sec is None else float(seek_sec),
+        decodeCacheMb=max(0, int(decode_cache_mb)),
         key=key,
         default=None,
     )

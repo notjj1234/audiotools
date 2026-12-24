@@ -1523,3 +1523,54 @@ def test_separate_stems_two_pass_runs_htdemucs_then_six_stem(tmp_path: Path):
     quality = json.loads(Path(artifacts["guitar_stem_quality_diagnostics"]).read_text(encoding="utf-8"))
     assert quality["attempted"] is True
     assert "high_end_energy_share" in quality
+
+
+def test_parse_demucs_progress_line_handles_structured_and_tqdm():
+    from audio_to_tab.demucs_bootstrap import parse_demucs_progress_line
+
+    assert parse_demucs_progress_line("[ATT_PROGRESS] done=5 total=20") == (5, 20)
+    assert parse_demucs_progress_line("  25%|██▌       | 35.0/140.0 [00:10<00:30, 3.5s/it]") == (35, 140)
+    assert parse_demucs_progress_line("Separating track foo.wav") is None
+
+
+def test_separate_stems_emits_real_chunk_progress_for_demucs(tmp_path):
+    audio = tmp_path / "long_song.wav"
+    audio.write_bytes(b"fake")
+    out_dir = tmp_path / "out"
+    stage_events: list[tuple[str, float, int | None, int | None, str]] = []
+
+    def fake_run(cmd, **kwargs):
+        on_line = kwargs.get("on_stderr_line")
+        assert on_line is not None
+        on_line("[ATT_PROGRESS] done=1 total=4")
+        on_line("[ATT_PROGRESS] done=2 total=4")
+        on_line("[ATT_PROGRESS] done=4 total=4")
+        out_root = Path(cmd[cmd.index("-o") + 1])
+        model_name = cmd[cmd.index("-n") + 1]
+        stem_dir = out_root / model_name / audio.stem
+        stem_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("vocals", "drums", "bass", "guitar", "piano", "other"):
+            sf.write(str(stem_dir / f"{name}.wav"), np.zeros((256, 2), dtype=np.float32), 44100)
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with (
+        patch("audio_to_tab.isolate.is_demucs_available", return_value=True),
+        patch("audio_to_tab.isolate.normalize_audio", side_effect=lambda src, dst: src),
+        patch("audio_to_tab.isolate._trim_audio", side_effect=lambda p, *a, **k: p),
+        patch("audio_to_tab.separate.run_process", side_effect=fake_run),
+    ):
+        separate_stems(
+            audio,
+            out_dir,
+            IsolateConfig(model="htdemucs_6s", quality="fast", max_duration_sec=15),
+            on_stage_progress=lambda stage, frac, done, total, phase: stage_events.append(
+                (stage, frac, done, total, phase)
+            ),
+        )
+
+    sep_chunks = [e for e in stage_events if e[0] == "separate" and e[2] and e[3]]
+    assert [(e[2], e[3]) for e in sep_chunks] == [(1, 4), (2, 4), (4, 4)]
+    fracs = [e[1] for e in sep_chunks]
+    assert fracs[0] < fracs[1] < fracs[2]
+    assert fracs[0] > 0.2 and fracs[-1] >= 0.95
+

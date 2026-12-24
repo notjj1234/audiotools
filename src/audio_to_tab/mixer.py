@@ -272,17 +272,26 @@ def audible_stems(
 
 
 def waveform_peaks(path: str | Path, *, num_points: int = 200) -> np.ndarray:
-    """Downsampled peak envelope for waveform proxy charts."""
-    data, _sr = sf.read(str(path), always_2d=True)
-    mono = np.abs(data).mean(axis=1)
-    if len(mono) == 0:
-        return np.zeros(num_points, dtype=np.float32)
-    if len(mono) <= num_points:
-        return mono.astype(np.float32)
-    chunk = max(1, len(mono) // num_points)
-    trimmed = mono[: chunk * num_points]
-    peaks = trimmed.reshape(num_points, chunk).max(axis=1)
-    return peaks.astype(np.float32)
+    """Downsampled peak envelope for waveform proxy charts.
+
+    Reads one float32 block per point: the mixer asks for every stem on open, and
+    a whole-song float64 read cost ~85 MB and ~2x the time per stem.
+    """
+    with sf.SoundFile(str(path)) as f:
+        frames = f.frames
+        if frames == 0:
+            return np.zeros(num_points, dtype=np.float32)
+        if frames <= num_points:
+            block = f.read(dtype="float32", always_2d=True)
+            return np.abs(block).mean(axis=1).astype(np.float32)
+        chunk = frames // num_points
+        peaks = np.zeros(num_points, dtype=np.float32)
+        for i in range(num_points):
+            block = f.read(chunk, dtype="float32", always_2d=True)
+            if len(block) == 0:
+                break
+            peaks[i] = np.abs(block).mean(axis=1).max()
+    return peaks
 
 
 def _load_stereo(path: Path) -> tuple[np.ndarray, int]:

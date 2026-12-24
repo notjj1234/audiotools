@@ -175,3 +175,39 @@ def test_export_mix_to_folder_wav(tmp_path: Path):
 def test_export_formats_include_expected_set():
     for fmt in ("wav", "mp3", "flac", "ogg", "opus", "m4a"):
         assert fmt in EXPORT_FORMATS
+
+
+def test_saving_again_keeps_the_file_already_there(tmp_path: Path):
+    """A YouTube save replaced any file with the same name, including one of yours."""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "Song.wav").write_bytes(b"mine")
+    mix = tmp_path / "mix.wav"
+    mix.write_bytes(b"new")
+    assert export_mix_to_folder(mix, out, "Song.wav", "wav").name == "Song (2).wav"
+    assert export_mix_to_folder(mix, out, "Song.wav", "wav").name == "Song (3).wav"
+    assert (out / "Song.wav").read_bytes() == b"mine"
+
+
+def test_saving_tracks_again_keeps_one_number_for_the_set(tmp_path: Path):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "Song_drums.wav").write_bytes(b"mine")
+    stems = {}
+    for name in ("vocals", "drums"):
+        stems[name] = tmp_path / f"{name}.wav"
+        stems[name].write_bytes(b"new")
+    export_tracks_to_folder(stems, out, "Song", "wav")
+    assert (out / "Song_drums.wav").read_bytes() == b"mine"
+    assert {p.name for p in out.iterdir()} == {
+        "Song_drums.wav",
+        "Song_vocals (2).wav",
+        "Song_drums (2).wav",
+    }
+
+
+def test_a_dot_in_the_song_name_is_not_an_extension(tmp_path: Path):
+    mix = tmp_path / "mix.wav"
+    mix.write_bytes(b"new")
+    saved = export_mix_to_folder(mix, tmp_path / "out", "Song feat. Someone.wav", "wav")
+    assert saved.name == "Song feat. Someone.wav"

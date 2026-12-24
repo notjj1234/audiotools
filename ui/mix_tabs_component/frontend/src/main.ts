@@ -482,5 +482,10 @@ window.addEventListener("resize", () => {
 });
 
 Streamlit.events.addEventListener(Streamlit.RENDER_EVENT, onRender);
+try {
+  window.frameElement?.removeAttribute("title");
+} catch {
+  /* cross-origin host */
+}
 Streamlit.setComponentReady();
 Streamlit.setFrameHeight(STRIP_HEIGHT_PX);

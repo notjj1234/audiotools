@@ -46,6 +46,7 @@ the default. Guitar refine is a separate opt-in stage.
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import json
 import logging
@@ -53,6 +54,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -61,6 +63,12 @@ from typing import Any
 
 import numpy as np
 
+from audio_to_tab.debug_telemetry import (
+    compute_stem_metrics,
+    compute_waveform_and_mel_summary,
+    is_stem_telemetry_enabled,
+    write_debug_telemetry_bundle,
+)
 from audio_to_tab.hardware import ensure_cuda_available, separate_progress_message
 from audio_to_tab.ingest import normalize_audio
 from audio_to_tab.lead_rhythm import LeadRhythmThresholds, resolve_lead_rhythm_mode
@@ -98,6 +106,7 @@ DEMUCS_INSTALL_HINT = (
 )
 
 ProgressCallback = Callable[[str, str], None]
+StageProgressCallback = Callable[[str, float, int | None, int | None, str], None]
 StageCompleteCallback = Callable[[str], None]
 
 
@@ -2180,6 +2189,7 @@ def _run_demucs_model(
     progress: ProgressCallback,
     should_abort: Callable[[], bool] | None = None,
     timeout_sec: float | None = None,
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ) -> None:
     """Run one Demucs pass into ``demucs_out`` (CLI or guitar-ft in-process)."""
     use_guitar_ft = (
@@ -2191,16 +2201,17 @@ def _run_demucs_model(
     if use_guitar_ft:
         try:
             progress("separate", separate_progress_message(cfg.device))
-            run_demucs_guitar_ft_inprocess(
-                audio_path,
-                demucs_out,
-                device=cfg.device,
-                quality=cfg.quality,
-                segment=effective_demucs_segment(model, cfg.demucs_segment),
-                jobs=max(1, int(cfg.demucs_jobs)),
-                shifts=cfg.demucs_shifts,
-                overlap=cfg.demucs_overlap,
-            )
+            ft_kwargs: dict[str, Any] = {
+                "device": cfg.device,
+                "quality": cfg.quality,
+                "segment": effective_demucs_segment(model, cfg.demucs_segment),
+                "jobs": max(1, int(cfg.demucs_jobs)),
+                "shifts": cfg.demucs_shifts,
+                "overlap": cfg.demucs_overlap,
+            }
+            if on_chunk_progress is not None:
+                ft_kwargs["on_chunk_progress"] = on_chunk_progress
+            run_demucs_guitar_ft_inprocess(audio_path, demucs_out, **ft_kwargs)
             return
         except Exception as exc:
             logger.warning("guitar-ft separation failed; falling back to stock 6s: %s", exc)
@@ -2229,7 +2240,13 @@ def _run_demucs_model(
     if cfg.two_stems:
         demucs_args.extend(["--two-stems", cfg.two_stems])
     demucs_args.append(str(audio_path))
-    run_demucs(demucs_args, should_abort=should_abort, timeout_sec=timeout_sec)
+    demucs_kwargs: dict[str, Any] = {
+        "should_abort": should_abort,
+        "timeout_sec": timeout_sec,
+    }
+    if on_chunk_progress is not None:
+        demucs_kwargs["on_chunk_progress"] = on_chunk_progress
+    run_demucs(demucs_args, **demucs_kwargs)
 
 
 def _run_separation_backend(
@@ -2242,15 +2259,18 @@ def _run_separation_backend(
     progress: ProgressCallback,
     should_abort: Callable[[], bool] | None = None,
     timeout_sec: float | None = None,
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ) -> None:
     """Run Demucs or an opt-in RoFormer / SCNet backend into ``demucs_out``."""
     if model in ROFORMER_MODELS:
         progress("separate", separate_progress_message(cfg.device))
-        run_roformer_model(audio_path, demucs_out, model=model, device=cfg.device)
+        extra = {"on_chunk_progress": on_chunk_progress} if on_chunk_progress is not None else {}
+        run_roformer_model(audio_path, demucs_out, model=model, device=cfg.device, **extra)
         return
     if model in SCNET_MODELS:
         progress("separate", separate_progress_message(cfg.device))
-        run_scnet_model(audio_path, demucs_out, device=cfg.device)
+        extra = {"on_chunk_progress": on_chunk_progress} if on_chunk_progress is not None else {}
+        run_scnet_model(audio_path, demucs_out, device=cfg.device, **extra)
         return
     _run_demucs_model(
         audio_path,
@@ -2261,6 +2281,7 @@ def _run_separation_backend(
         progress=progress,
         should_abort=should_abort,
         timeout_sec=timeout_sec,
+        on_chunk_progress=on_chunk_progress,
     )
 
 
@@ -2268,6 +2289,7 @@ def _maybe_refine_guitar(
     artifacts: dict[str, Path],
     cfg: IsolateConfig,
     progress: ProgressCallback,
+    on_stage_progress: StageProgressCallback | None = None,
 ) -> None:
     """Opt-in MelBand guitar specialist; skip (with warning) if extra missing."""
     if not cfg.guitar_refine or "guitar" not in artifacts:
@@ -2279,14 +2301,27 @@ def _maybe_refine_guitar(
             ROFORMER_INSTALL_HINT,
         )
         return
+    if on_stage_progress is not None:
+        on_stage_progress("guitar_refine", 0.0, 0, None, "loading")
     try:
         residual = artifacts.get("other")
         ensure_guitar_prerefine_backup(artifacts["guitar"])
+        refine_kwargs: dict[str, Any] = {
+            "residual_path": residual if residual is not None and residual.is_file() else None,
+            "device": cfg.device,
+        }
+        if on_stage_progress is not None:
+
+            def _refine_chunk(done: int, total: int) -> None:
+                if total > 0:
+                    frac = min(0.98, max(0.0, done / total))
+                    on_stage_progress("guitar_refine", frac, done, total, "refining")
+
+            refine_kwargs["on_chunk_progress"] = _refine_chunk
         run_guitar_refine(
             artifacts["guitar"],
             artifacts["guitar"],
-            residual_path=residual if residual is not None and residual.is_file() else None,
-            device=cfg.device,
+            **refine_kwargs,
         )
         save_guitar_refined_backup(artifacts["guitar"])
         progress("guitar_refine", "Guitar refinement complete")
@@ -2301,6 +2336,7 @@ def separate_stems(
     config: IsolateConfig | None = None,
     *,
     on_progress: ProgressCallback | None = None,
+    on_stage_progress: StageProgressCallback | None = None,
     should_abort: Callable[[], bool] | None = None,
     checkpoint_dir: str | Path | None = None,
     completed_stages: set[str] | frozenset[str] | list[str] | None = None,
@@ -2352,6 +2388,12 @@ def separate_stems(
     if ckpt_root is not None:
         ckpt_root.mkdir(parents=True, exist_ok=True)
 
+    telemetry_on = is_stem_telemetry_enabled()
+    t_total_start = time.perf_counter()
+    stage_timings: dict[str, float] = {}
+    precomputed_input_metrics: dict[str, Any] | None = None
+    precomputed_input_summary: dict[str, Any] | None = None
+
     def _ingest_trimmed(work: Path) -> Path:
         _abort_if(should_abort)
         progress("ingest", "Preparing audio")
@@ -2375,13 +2417,36 @@ def separate_stems(
         progress("ingest", trim_message)
         return _trim_audio(normalized, trim_length, start_sec=trim_start)
 
+    def _make_chunk_reporter(
+        *,
+        start_frac: float = 0.0,
+        end_frac: float = 0.98,
+        phase: str = "separating",
+    ) -> Callable[[int, int], None] | None:
+        if on_stage_progress is None:
+            return None
+        span = max(0.0, end_frac - start_frac)
+
+        def _report(done: int, total: int) -> None:
+            if total <= 0:
+                return
+            ratio = min(1.0, max(0.0, done / total))
+            frac = min(end_frac, start_frac + span * ratio)
+            on_stage_progress("separate", frac, done, total, phase)
+
+        return _report
+
     def _run_separate_stage(trimmed: Path, work: Path) -> Path:
         demucs_out = work / "demucs_out"
         demucs_out.mkdir(parents=True, exist_ok=True)
         progress("separate", separate_progress_message(cfg.device))
+        if on_stage_progress is not None:
+            on_stage_progress("separate", 0.0, 0, None, "loading")
         if cfg.two_pass:
             pass1_out = work / "pass1"
             pass2_out = work / "pass2"
+            p1_cb = _make_chunk_reporter(start_frac=0.0, end_frac=0.49, phase="pass1")
+            p1_extra = {"on_chunk_progress": p1_cb} if p1_cb is not None else {}
             _run_demucs_model(
                 trimmed,
                 pass1_out,
@@ -2391,9 +2456,12 @@ def separate_stems(
                 progress=progress,
                 should_abort=should_abort,
                 timeout_sec=subprocess_timeout_sec,
+                **p1_extra,
             )
             pass1 = _collect_stem_wavs(pass1_out)
             other = pass1.get("other")
+            p2_cb = _make_chunk_reporter(start_frac=0.49, end_frac=0.98, phase="pass2")
+            p2_extra = {"on_chunk_progress": p2_cb} if p2_cb is not None else {}
             if other is None or not other.is_file():
                 logger.warning("two-pass missing other stem; falling back to single-pass 6s")
                 _run_separation_backend(
@@ -2405,6 +2473,7 @@ def separate_stems(
                     progress=progress,
                     should_abort=should_abort,
                     timeout_sec=subprocess_timeout_sec,
+                    **p2_extra,
                 )
             else:
                 progress("separate", "Separating guitar from the leftover mix")
@@ -2417,10 +2486,13 @@ def separate_stems(
                     progress=progress,
                     should_abort=should_abort,
                     timeout_sec=subprocess_timeout_sec,
+                    **p2_extra,
                 )
                 pass2 = _collect_stem_wavs(pass2_out)
                 merge_two_pass_stems(pass1, pass2, demucs_out)
         else:
+            cb = _make_chunk_reporter(start_frac=0.0, end_frac=0.98, phase="separating")
+            extra = {"on_chunk_progress": cb} if cb is not None else {}
             _run_separation_backend(
                 trimmed,
                 demucs_out,
@@ -2430,7 +2502,10 @@ def separate_stems(
                 progress=progress,
                 should_abort=should_abort,
                 timeout_sec=subprocess_timeout_sec,
+                **extra,
             )
+        if on_stage_progress is not None:
+            on_stage_progress("separate", 0.99, None, None, "saving")
         return demucs_out
 
     def _copy_demucs_checkpoint(demucs_out: Path) -> None:
@@ -2532,10 +2607,22 @@ def separate_stems(
                 artifacts["ensemble_guitar_diagnostics"] = ensemble_path
                 logger.debug("guitar ensemble: %s", diag.reason)
 
+    def _capture_input_telemetry(trimmed_path: Path) -> None:
+        nonlocal precomputed_input_metrics, precomputed_input_summary
+        if not telemetry_on or not trimmed_path.is_file():
+            return
+        try:
+            m, st, sr = compute_stem_metrics(trimmed_path)
+            precomputed_input_metrics = m
+            precomputed_input_summary = compute_waveform_and_mel_summary(st, sr)
+        except Exception as exc:
+            logger.debug("input telemetry capture skipped: %s", exc)
+
     if ckpt_root is not None:
         work = ckpt_root / "work"
         work.mkdir(parents=True, exist_ok=True)
         trimmed_ckpt = ckpt_root / "trimmed.wav"
+        t_ingest_start = time.perf_counter()
         if _stage_done(completed, "ingest") and trimmed_ckpt.is_file():
             trimmed = trimmed_ckpt
         else:
@@ -2543,7 +2630,10 @@ def separate_stems(
             shutil.copy2(trimmed, trimmed_ckpt)
             _mark_stage_complete("ingest", on_stage_complete)
             _abort_if(should_abort)
+        stage_timings["ingest"] = round(time.perf_counter() - t_ingest_start, 3)
+        _capture_input_telemetry(trimmed)
 
+        t_sep_start = time.perf_counter()
         if _stage_done(completed, "separate") and (ckpt_root / "demucs_out").is_dir():
             demucs_out = _restore_demucs_checkpoint(work)
         else:
@@ -2552,20 +2642,28 @@ def separate_stems(
             _copy_demucs_checkpoint(demucs_out)
             _mark_stage_complete("separate", on_stage_complete)
             _abort_if(should_abort)
+        stage_timings["separate"] = round(time.perf_counter() - t_sep_start, 3)
         artifacts = _collect_into_out_dir(demucs_out)
         _maybe_ensemble_guitar(artifacts, trimmed)
     else:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
+            t_ingest_start = time.perf_counter()
             trimmed = _ingest_trimmed(work)
+            stage_timings["ingest"] = round(time.perf_counter() - t_ingest_start, 3)
+            _capture_input_telemetry(trimmed)
             _abort_if(should_abort)
+            t_sep_start = time.perf_counter()
             demucs_out = _run_separate_stage(trimmed, work)
+            stage_timings["separate"] = round(time.perf_counter() - t_sep_start, 3)
             artifacts = _collect_into_out_dir(demucs_out)
             _maybe_ensemble_guitar(artifacts, trimmed)
 
     if not _stage_done(completed, "guitar_refine"):
         _abort_if(should_abort)
-        _maybe_refine_guitar(artifacts, cfg, progress)
+        t_ref_start = time.perf_counter()
+        _maybe_refine_guitar(artifacts, cfg, progress, on_stage_progress)
+        stage_timings["guitar_refine"] = round(time.perf_counter() - t_ref_start, 3)
         if ckpt_root is not None and "guitar" in artifacts and artifacts["guitar"].is_file():
             shutil.copy2(artifacts["guitar"], ckpt_root / "guitar.wav")
         _mark_stage_complete("guitar_refine", on_stage_complete)
@@ -2682,6 +2780,7 @@ def separate_stems(
         )
 
     lead_rhythm_diag = None
+    lr_trace: dict[str, Any] = {}
     # Default isolate path: one combined Guitar stem. Lead/Rhythm only when
     # explicitly opted in (CLI/eval via lead_rhythm / dual_guitar).
     run_lead_rhythm = bool(cfg.lead_rhythm or cfg.dual_guitar)
@@ -2691,10 +2790,19 @@ def separate_stems(
 
             logger.debug("Lead/Rhythm skipped — no guitar stem")
             progress("guitar_split", "Separating tracks")
+            t_lr_start = time.perf_counter()
+            lr_kwargs: dict[str, Any] = {"use_basic_pitch": False}
+            if telemetry_on:
+                sig = inspect.signature(split_lead_rhythm_guitar)
+                if "telemetry_out" in sig.parameters or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    lr_kwargs["telemetry_out"] = lr_trace
             # Still write diagnostics so the mixer can say why nothing was split.
             extra, lead_rhythm_diag = split_lead_rhythm_guitar(
-                out_dir / "guitar.wav", out_dir, use_basic_pitch=False
+                out_dir / "guitar.wav", out_dir, **lr_kwargs
             )
+            stage_timings["lead_rhythm"] = round(time.perf_counter() - t_lr_start, 3)
             artifacts.update(extra)
     elif run_lead_rhythm:
         from audio_to_tab.lead_rhythm import split_lead_rhythm_guitar
@@ -2705,14 +2813,29 @@ def separate_stems(
         )
         progress("guitar_split", "Separating tracks")
         vocals_wav = artifacts.get("vocals")
+        bass_wav = artifacts.get("bass")
+        drums_wav = artifacts.get("drums")
+        t_lr_start = time.perf_counter()
+        lr_kwargs = {
+            "thresholds": cfg.lead_rhythm_thresholds,
+            "emit_mode": emit_mode,
+            # Vocal silence + bass root / drum pulse cues disambiguate roles.
+            "vocals_path": Path(vocals_wav) if vocals_wav else None,
+            "bass_path": Path(bass_wav) if bass_wav else None,
+            "drums_path": Path(drums_wav) if drums_wav else None,
+        }
+        if telemetry_on:
+            sig = inspect.signature(split_lead_rhythm_guitar)
+            if "telemetry_out" in sig.parameters or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                lr_kwargs["telemetry_out"] = lr_trace
         extra, lead_rhythm_diag = split_lead_rhythm_guitar(
             artifacts["guitar"],
             out_dir,
-            thresholds=cfg.lead_rhythm_thresholds,
-            emit_mode=emit_mode,
-            # Vocal silence is a strong "solo section" cue for the temporal split.
-            vocals_path=Path(vocals_wav) if vocals_wav else None,
+            **lr_kwargs,
         )
+        stage_timings["lead_rhythm"] = round(time.perf_counter() - t_lr_start, 3)
         artifacts.update(extra)
         logger.debug("lead/rhythm: %s", lead_rhythm_diag.reason)
         progress("guitar_split", "Separating tracks")
@@ -2788,5 +2911,23 @@ def separate_stems(
             logger.debug("metronome stem skipped", exc_info=True)
 
     attach_guitar_refine_backups(artifacts)
+    if telemetry_on:
+        stage_timings["total"] = round(time.perf_counter() - t_total_start, 3)
+        try:
+            bundle_path = write_debug_telemetry_bundle(
+                output_dir=out_dir,
+                input_audio_path=trimmed if Path(trimmed).is_file() else src,
+                original_source_path=src,
+                config=cfg,
+                artifacts=artifacts,
+                completed_stages=sorted(completed),
+                stage_timings_sec=stage_timings,
+                lead_rhythm_trace=lr_trace or None,
+                precomputed_input_metrics=precomputed_input_metrics,
+                precomputed_input_summary=precomputed_input_summary,
+            )
+            artifacts["debug_telemetry_bundle"] = bundle_path
+        except Exception as exc:
+            logger.warning("debug telemetry bundle generation failed: %s", exc)
     progress("done", "Finish")
     return artifacts

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import traceback
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -18,14 +19,20 @@ from ui.common import (
     edition_product_name,
     should_show_global_loading,
 )
+from ui.update_check import RELEASES_URL, available_update, start_daily_check
 from ui.isolate_state import (
+    DEBUG_TELEMETRY_UI_KEY,
     ISOLATE_UI_STATE_FILENAME,
     SHELL_VIEW_KEY,
     UI_MODE_KEY,
     UI_MODES,
+    load_debug_telemetry_mode,
     load_ui_mode,
+    write_debug_telemetry_mode,
     write_ui_mode,
+    apply_native_theme,
     build_theme_css_vars,
+    get_effective_theme_mode,
     load_theme_state,
 )
 from ui.satoshi_font import satoshi_font_face_css
@@ -111,6 +118,10 @@ st.html(
   /* Satoshi on text only — never on Material Icons. A blanket [class*="st-"]
      override made Streamlit ligatures (upload, arrow_right, keyboard_double_*)
      render as overlapping plain text instead of icons. */
+  html, body, .stApp {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
   html, body, .stApp,
   [data-testid="stAppViewContainer"],
   [data-testid="stSidebar"],
@@ -137,7 +148,7 @@ st.html(
   [data-testid="stBottomBlockContainer"],
   section.main,
   button, input, textarea, select, label, p, h1, h2, h3, h4, h5, h6, li, span {
-    font-family: "Satoshi", system-ui, sans-serif !important;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Satoshi", system-ui, sans-serif !important;
   }
   .material-icons,
   .material-icons-outlined,
@@ -148,6 +159,7 @@ st.html(
   .material-symbols-rounded,
   .material-symbols-sharp,
   [data-testid="stIconMaterial"],
+  [data-testid^="stExpanderIcon"],
   [data-testid="stExpanderIcon"],
   [data-testid="stIcon"],
   /* Alert/toast/dialog icons are bare spans with their own testids; without
@@ -253,31 +265,68 @@ st.html(
      the end of the page. Without slack below, a shorter panel clamps the
      scroll and the whole page jumps down under the cursor. */
   .stApp:has(.st-key-isolate_mix_tool) [data-testid="stMainBlockContainer"] {
-    padding-bottom: 60vh !important;
+    padding-bottom: 30vh !important;
   }
-  /* An open expander is navy card, the same fill as every input, so fields
-     inside Advanced / Export had no visible edge. Recess them to the ground. */
+  /* An open expander is raised card, so recess fields inside it cleanly. */
   [data-testid="stExpander"] [data-baseweb="select"] > div,
   [data-testid="stExpander"] [data-testid="stSelectbox"] [role="group"],
-  [data-testid="stExpander"] [data-baseweb="input"],
-  [data-testid="stExpander"] [data-baseweb="input"] input,
-  [data-testid="stExpander"] [data-baseweb="textarea"],
-  [data-testid="stExpander"] [data-baseweb="textarea"] textarea,
+  [data-testid="stExpander"] [data-testid="stTextInputRootElement"],
+  [data-testid="stExpander"] [data-testid="stTextInputRootElement"] input,
+  [data-testid="stExpander"] [data-testid="stTextAreaRootElement"],
+  [data-testid="stExpander"] [data-testid="stTextAreaRootElement"] textarea,
   [data-testid="stExpander"] [data-testid="stNumberInputContainer"],
   [data-testid="stExpander"] [data-testid="stNumberInputContainer"] input {
-    background-color: var(--color-bg-deepest, #192542) !important;
+    background-color: var(--color-bg-inset, #131315) !important;
   }
-  /* Selected segment / pill: Streamlit fills it with amber at 10% alpha,
-     which reads brown on navy. Lift with navy highlight; amber stays the edge. */
+  /* Streamlit fades captions to 60%; keep them legible against Studio Dark. */
+  body [data-testid="stCaptionContainer"] {
+    opacity: 0.92;
+  }
+  /* Selected segment / pill: neutral Apple elevated segment with crisp border. */
   [data-testid="stButtonGroup"] button[aria-checked="true"] {
-    background-color: var(--color-bg-highlight, #35557C) !important;
+    background-color: var(--color-bg-highlight, #323236) !important;
     border-color: var(--color-accent-primary, #F6AD49) !important;
-    color: var(--color-text-primary, #F4F7FB) !important;
+    color: var(--color-text-primary, #F5F5F7) !important;
   }
-  /* Isolation: Streamlit's 6rem top padding plus empty style containers left
-     ~150px of dead space above the title (I-634). */
-  .stApp:has(.st-key-isolate_sticky_chrome) [data-testid="stMainBlockContainer"] {
-    padding-top: 3.5rem !important;
+  /* Streamlit's 6rem top padding plus empty style containers left ~150px of
+     dead space above the title (I-634). Every page, so the title holds still
+     when moving between them; Home sets its own. */
+  .stApp [data-testid="stMainBlockContainer"] {
+    padding-top: 2rem !important;
+  }
+  /* Streamlit's 5rem sides cost a small window a quarter of the mixer. */
+  @media (max-width: 1100px) {
+    .stApp [data-testid="stMainBlockContainer"] {
+      padding-left: 2rem !important;
+      padding-right: 2rem !important;
+    }
+  }
+  /* Both overlays are emptied when the run ends; in flow, their flex gap went
+     with them and the whole page moved up 16px. */
+  [data-testid="stElementContainer"]:has(.audiotools-global-loading-root),
+  [data-testid="stElementContainer"]:has(.audiotools-mode-switch) {
+    position: absolute !important;
+  }
+  /* Streamlit's grey bar mounts above a loading component and pushes it down. */
+  [data-testid="stElementContainer"]:has([data-testid="stCustomComponentV1"]) [data-testid="stSkeleton"] {
+    display: none !important;
+  }
+  /* Tab PDF: the type list has MIME codes for the macOS file picker, and the
+     uploader prints them. The label and caption already say what fits. */
+  .st-key-tab_pdf_upload [data-testid="stFileUploaderDropzoneInstructions"] {
+    visibility: hidden !important;
+  }
+  /* The uploader paints stacked, then measures itself and flips to one row.
+     Empty state only: a staged file draws its chip inside the zone. */
+  @media (min-width: 900px) {
+    [data-testid="stFileUploaderDropzone"]:has([data-testid="stFileUploaderDropzoneInstructions"]) {
+      flex-direction: row !important;
+    }
+  }
+  /* Streamlit keeps the previous view's elements until the run ends. Only
+     columns belong directly in a column row. */
+  [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) > [data-testid="stElementContainer"] {
+    display: none !important;
   }
 
   /* Motion grammar: 120 / 200 / 320 ms, ease-out-quart, opacity + transform
@@ -334,6 +383,13 @@ st.html(
     }
   }
 
+  /* Home removes the page padding and gaps; the error page needs both. */
+  .stApp [data-testid="stMain"] [data-testid="stVerticalBlock"].st-key-att_page_error.st-key-att_page_error {
+    width: min(720px, 100%);
+    padding: 48px 24px !important;
+    gap: 16px !important;
+  }
+
   /* Working state: one centred card with a fixed minimum height, so stage and
      ETA changes never resize it (I-635). */
   .st-key-isolate_working_card {
@@ -341,10 +397,52 @@ st.html(
     min-height: 196px;
     margin: 24px auto 4px !important;
   }
-  /* Isolation section headings: one step down from the page title, so the
-     page reads as title > sections > controls. */
-  .stApp:has(.st-key-isolate_sticky_chrome) [data-testid="stMain"] [data-testid="stHeading"] h3 {
-    font-size: 1.375rem !important;
+  /* Streamlit's own menu: Settings is in the sidebar, the rest is not ours. */
+  [data-testid="stMainMenu"] {
+    display: none !important;
+  }
+  /* Streamlit's "Press Enter to submit form" hint; every form has its own button. */
+  [data-testid="InputInstructions"] {
+    display: none !important;
+  }
+  [data-testid="stMain"] [data-testid="stHeading"] h1 {
+    font-size: 1.35rem !important;
+    font-weight: 600 !important;
+    letter-spacing: -0.02em !important;
+    line-height: 1.25 !important;
+    padding: 0.1rem 0 0.25rem !important;
+  }
+  .st-key-isolate_page_title [data-testid="stHeading"] h1 {
+    font-size: 1.25rem !important;
+    padding: 0 0 0.15rem !important;
+    margin: 0 !important;
+  }
+  /* Song options floats over the mixer's title line and takes no room of its own. */
+  [data-testid="stLayoutWrapper"]:has(> .st-key-isolate_mix_head),
+  .st-key-isolate_song_options {
+    position: relative;
+    z-index: 70;
+  }
+  .st-key-isolate_mix_head,
+  .st-key-isolate_mix_head [data-testid="stLayoutWrapper"]:has(> .st-key-isolate_song_options),
+  .st-key-isolate_song_options {
+    height: 0 !important;
+    min-height: 0 !important;
+    gap: 0 !important;
+    overflow: visible !important;
+  }
+  .st-key-isolate_song_options [data-testid="stPopover"] {
+    position: absolute;
+    right: 0;
+    top: 12px;
+    width: auto !important;
+  }
+  /* Section headings: one step down from the page title, so the
+     page reads as title, then sections, then controls. */
+  [data-testid="stMain"] [data-testid="stHeading"] :is(h2, h3) {
+    font-size: 1.125rem !important;
+    font-weight: 600 !important;
+    letter-spacing: -0.015em !important;
     line-height: 1.3 !important;
   }
 
@@ -356,8 +454,8 @@ st.html(
     z-index: 70;
   }
   .st-key-isolate_separate_bar {
-    background: var(--color-bg-deepest, #192542);
-    border-top: 1px solid var(--color-border-subtle, rgba(168, 184, 204, 0.28));
+    background: var(--color-bg-deepest, #1C1C1E);
+    border-top: 1px solid var(--color-border-subtle, rgba(255, 255, 255, 0.09));
     padding: 12px 0 16px;
     margin-top: 8px;
   }
@@ -403,8 +501,8 @@ st.html(
   [data-testid="stFormSubmitButton"] button p,
   [data-testid="stFormSubmitButton"] button span,
   [data-testid="stFormSubmitButton"] button div {
-    color: #192542 !important;
-    -webkit-text-fill-color: #192542 !important;
+    color: #141416 !important;
+    -webkit-text-fill-color: #141416 !important;
     opacity: 1 !important;
   }
   [data-testid="stFormSubmitButton"] button {
@@ -444,20 +542,20 @@ st.html(
   [data-testid="stPopover"] button:disabled {
     opacity: 0.45 !important;
   }
-  /* Faded amber reads brown over navy, so a disabled primary drops to the
-     card fill with muted text instead. */
+  /* Faded amber reads brown over dark surfaces, so a disabled primary drops to
+     the raised control fill with muted text instead. */
   button[data-testid="stBaseButton-primary"]:disabled,
   button[data-testid="stBaseButton-primaryFormSubmit"]:disabled {
-    background-color: var(--color-bg-raised, #2A4467) !important;
-    border-color: var(--color-border-subtle, rgba(168, 184, 204, 0.28)) !important;
+    background-color: var(--color-bg-raised, #262629) !important;
+    border-color: var(--color-border-subtle, rgba(255, 255, 255, 0.09)) !important;
     opacity: 0.6 !important;
   }
   button[data-testid="stBaseButton-primary"]:disabled,
   button[data-testid="stBaseButton-primary"]:disabled p,
   button[data-testid="stBaseButton-primaryFormSubmit"]:disabled,
   button[data-testid="stBaseButton-primaryFormSubmit"]:disabled p {
-    color: var(--color-text-muted, #B7C3D4) !important;
-    -webkit-text-fill-color: var(--color-text-muted, #B7C3D4) !important;
+    color: var(--color-text-muted, #98989D) !important;
+    -webkit-text-fill-color: var(--color-text-muted, #98989D) !important;
   }
   @media (prefers-reduced-motion: reduce) {
     [data-testid="stButton"] button,
@@ -550,6 +648,11 @@ st.html(
     z-index: 60 !important;
     min-height: 280px !important;
   }
+  /* Still mounting (no height reported): fill the window, so the tools below
+     do not flash into view on every mix switch. */
+  iframe[title*="stem_mixer"][height="0"] {
+    min-height: 100vh !important;
+  }
   /* Reserve the mixer's smallest real height (2 stems + click ≈ 547px) before
      the iframe reports in. It mounted at 0px and pushed everything below it
      down by its full height (I-630). Taller mixes still grow past this. */
@@ -570,13 +673,17 @@ st.html(
     position: sticky !important;
     top: 3.75rem !important;
     z-index: 90 !important;
-    background: var(--color-bg-deepest, #192542) !important;
+    background: var(--color-bg-deepest, #1C1C1E) !important;
     padding-bottom: 0 !important;
     margin-bottom: 0 !important;
   }
   .st-key-isolate_sticky_chrome,
   div[class*="st-key-isolate_sticky_chrome"] {
-    background: var(--color-bg-deepest, #192542) !important;
+    background: var(--color-bg-deepest, #1C1C1E) !important;
+  }
+  /* Buttons paint before the tab strip iframe: hold the row at its final height. */
+  .st-key-isolate_sticky_chrome [data-testid="stHorizontalBlock"] {
+    min-height: 56px;
   }
   /* 0-height scroll helper must not reserve a blank strip under the title. */
   .st-key-isolate_sticky_chrome [data-testid="stCustomComponentV1"]:has(iframe[height="0"]),
@@ -617,11 +724,24 @@ st.html(
     width: min(440px, calc(100vw - 48px));
     margin: 0 !important;
   }
-  .st-key-isolate_status_strip [data-testid="stVerticalBlockBorderWrapper"],
-  .st-key-isolate_status_strip > [data-testid="stVerticalBlock"] > div {
-    background: var(--color-bg-deepest, #192542);
-    box-shadow: 0 8px 24px rgba(10, 16, 32, 0.45);
-    border-radius: 10px;
+  /* Opaque frosted panel: the page showed through, so neither could be read. */
+  .st-key-isolate_status_strip {
+    background: color-mix(in srgb, var(--color-bg-raised, #262629) 92%, transparent);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid var(--color-border-subtle, rgba(255, 255, 255, 0.09));
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.44);
+    border-radius: 12px;
+  }
+  /* Clear of the Back and Separate bar, which it used to cover. */
+  .stApp:has(.st-key-isolate_separate_bar) [data-testid="stLayoutWrapper"]:has(> .st-key-isolate_status_strip),
+  .stApp:has(.st-key-isolate_separate_bar) .st-key-isolate_status_strip {
+    bottom: 96px;
+  }
+  /* A failure is taller than a progress line; the key-and-chord notice goes above it. */
+  .stApp:has(.st-key-isolate_status_strip [class*="st-key-isolate_retry_"]) [data-testid="stLayoutWrapper"]:has(> .st-key-att_analysis_status_slot),
+  .stApp:has(.st-key-isolate_status_strip [class*="st-key-isolate_retry_"]) .st-key-att_analysis_status_slot {
+    bottom: 216px;
   }
 
   /* Moises Home|mix|+ strip: sits inside sticky chrome (no separate sticky top). */
@@ -629,7 +749,11 @@ st.html(
   div[class*="st-key-isolate_mix_tabs_strip"] {
     position: relative !important;
     z-index: 1 !important;
-    background: var(--color-bg-deepest, #192542) !important;
+    background: var(--color-bg-deepest, #1C1C1E) !important;
+    height: 48px !important;
+    min-height: 48px !important;
+    max-height: 48px !important;
+    line-height: 0 !important;
     padding-top: 0 !important;
     padding-bottom: 0 !important;
     margin-top: 0 !important;
@@ -644,11 +768,27 @@ st.html(
     overflow: hidden !important;
     pointer-events: none !important;
   }
+  .st-key-isolate_mix_tabs_strip [data-testid="stCustomComponentV1"]:last-of-type,
+  div[class*="st-key-isolate_mix_tabs_strip"] [data-testid="stCustomComponentV1"]:last-of-type {
+    height: 48px !important;
+    min-height: 48px !important;
+    max-height: 48px !important;
+    line-height: 0 !important;
+    font-size: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  /* HTML iframes default to inline/baseline, leaving a descender gap under the 48px bar. */
   .st-key-isolate_mix_tabs_strip [data-testid="stCustomComponentV1"] iframe,
   div[class*="st-key-isolate_mix_tabs_strip"] iframe {
+    display: block !important;
+    vertical-align: top !important;
     min-height: 0 !important;
     height: 48px !important;
-    max-height: 52px !important;
+    max-height: 48px !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
   }
 
   /* YouTube search dialog: blur + dim the page behind the centered modal */
@@ -659,52 +799,65 @@ st.html(
   }
 
   /* Refresh + Queue sit on the mix-tabs row (visible sticky band).
+     Match both Lite (Queue only) and Pro (Queue + Refresh).
      The open Queue card is position:fixed; its in-flow wrapper must not
      stretch this row, or Refresh drops below Queue while a job is open.
      Action columns stay content-sized so "Refresh" / "Queue (N)" never
      letter-wrap when the window shrinks; the tab strip flexes instead. */
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) {
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) {
     align-items: center !important;
     overflow: visible !important;
     flex-wrap: nowrap !important;
-    gap: 0.4rem !important;
+    gap: 0 !important;
   }
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) [data-testid="stColumn"],
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) [data-testid="column"] {
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) [data-testid="stColumn"],
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) [data-testid="column"] {
     display: flex !important;
     align-items: center !important;
     overflow: visible !important;
   }
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh)
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot))
     [data-testid="stColumn"]:has(.st-key-isolate_mix_tabs_strip),
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh)
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot))
     [data-testid="column"]:has(.st-key-isolate_mix_tabs_strip) {
     flex: 1 1 auto !important;
     min-width: 0 !important;
     width: auto !important;
   }
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh)
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot))
+    [data-testid="stColumn"]:has(.st-key-isolate_mix_tabs_strip) :is(
+      [data-testid="stVerticalBlock"],
+      [data-testid="stElementContainer"],
+      [data-testid="stLayoutWrapper"]
+    ) {
+    gap: 0 !important;
+    margin-top: 0 !important;
+    margin-bottom: 0 !important;
+    padding-top: 0 !important;
+    padding-bottom: 0 !important;
+  }
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot))
     [data-testid="stColumn"]:has(.st-key-isolate_queue_toggle_slot),
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh)
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot))
     [data-testid="column"]:has(.st-key-isolate_queue_toggle_slot),
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh)
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot))
     [data-testid="stColumn"]:has(.st-key-isolate_refresh),
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh)
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot))
     [data-testid="column"]:has(.st-key-isolate_refresh) {
     flex: 0 0 auto !important;
     width: auto !important;
     min-width: 6.25rem !important;
     max-width: none !important;
   }
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) [data-testid="stLayoutWrapper"],
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) [data-testid="stElementContainer"],
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) [data-testid="stVerticalBlockBorderWrapper"] {
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) [data-testid="stLayoutWrapper"],
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) [data-testid="stElementContainer"],
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) [data-testid="stVerticalBlockBorderWrapper"] {
     overflow: visible !important;
   }
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) [data-testid="stVerticalBlock"]:has(.st-key-isolate_queue_float) {
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) [data-testid="stVerticalBlock"]:has(.st-key-isolate_queue_float) {
     gap: 0 !important;
   }
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) :is(
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) :is(
     [data-testid="stElementContainer"],
     [data-testid="stLayoutWrapper"],
     [data-testid="stVerticalBlockBorderWrapper"]
@@ -717,11 +870,11 @@ st.html(
     overflow: visible !important;
     border: none !important;
   }
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) .st-key-isolate_refresh,
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) .st-key-isolate_queue_toggle,
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) .st-key-isolate_queue_toggle_slot,
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) [data-testid="stElementContainer"]:has(.st-key-isolate_refresh),
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) [data-testid="stElementContainer"]:has(.st-key-isolate_queue_toggle_slot) {
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_refresh,
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_queue_toggle,
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_queue_toggle_slot,
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) [data-testid="stElementContainer"]:has(.st-key-isolate_refresh),
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) [data-testid="stElementContainer"]:has(.st-key-isolate_queue_toggle_slot) {
     display: flex;
     align-items: center;
     justify-content: flex-end;
@@ -732,30 +885,68 @@ st.html(
     padding-top: 0 !important;
     padding-bottom: 0 !important;
   }
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) .st-key-isolate_refresh button,
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) .st-key-isolate_queue_toggle button {
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_refresh button,
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_queue_toggle button {
+    position: relative !important;
     box-sizing: border-box !important;
     display: inline-flex !important;
     align-items: center !important;
     justify-content: center !important;
     line-height: 20px !important;
-    /* Same height as the mix-tabs iframe so tops/bottoms share one edge. */
+    /* Same height as the mix-tabs iframe so tops/bottoms share one hairline. */
     height: 48px !important;
     min-height: 48px !important;
     width: auto !important;
     min-width: 6.25rem !important;
     max-width: none !important;
     margin: 0 !important;
-    padding-top: 0 !important;
+    padding-top: 6px !important;
     padding-bottom: 0 !important;
-    padding-left: 0.75rem !important;
-    padding-right: 0.75rem !important;
+    padding-left: 0.85rem !important;
+    padding-right: 0.85rem !important;
+    border-radius: 0 !important;
+    border: none !important;
+    border-left: none !important;
+    border-bottom: 1px solid var(--color-border-subtle, rgba(255, 255, 255, 0.09)) !important;
+    background: var(--color-bg-deepest, #1C1C1E) !important;
+    color: var(--color-text-secondary, #C7C7CC) !important;
+    font-size: 0.8125rem !important;
+    font-weight: 500 !important;
     white-space: nowrap !important;
   }
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) .st-key-isolate_refresh button p,
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) .st-key-isolate_queue_toggle button p,
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) .st-key-isolate_refresh button div,
-  [data-testid="stHorizontalBlock"]:has(.st-key-isolate_refresh) .st-key-isolate_queue_toggle button div {
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_refresh button::before,
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_queue_toggle button::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 15px;
+    bottom: 10px;
+    width: 1px;
+    background: var(--color-border-subtle, rgba(255, 255, 255, 0.09));
+    pointer-events: none;
+  }
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_refresh button:hover:not(:disabled)::before,
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_queue_toggle button:hover:not(:disabled)::before,
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_queue_toggle button[data-testid="stBaseButton-primary"]::before {
+    opacity: 0;
+  }
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_refresh button:hover:not(:disabled),
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_queue_toggle button:hover:not(:disabled) {
+    background: var(--color-bg-raised, #262629) !important;
+    color: var(--color-text-primary, #F5F5F7) !important;
+  }
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_queue_toggle button[data-testid="stBaseButton-primary"] {
+    background: var(--color-bg-raised, #262629) !important;
+    color: var(--color-accent-primary, #f6ad49) !important;
+    border-bottom: 2px solid var(--color-accent-primary, #f6ad49) !important;
+  }
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_queue_toggle button[data-testid="stBaseButton-primary"] p {
+    color: var(--color-accent-primary, #f6ad49) !important;
+  }
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_refresh button p,
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_queue_toggle button p,
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_refresh button div,
+  [data-testid="stHorizontalBlock"]:is(:has(.st-key-isolate_refresh), :has(.st-key-isolate_queue_toggle_slot)) .st-key-isolate_queue_toggle button div {
     display: flex !important;
     align-items: center !important;
     justify-content: center !important;
@@ -804,10 +995,11 @@ st.html(
     min-height: calc(100vh - 14.5rem) !important;
   }
   .st-key-isolate_source_entry {
-    width: min(40rem, 100%);
-    max-width: 40rem;
+    width: min(35rem, 100%);
+    max-width: 35rem;
     margin-left: auto !important;
     margin-right: auto !important;
+    padding-bottom: 3rem !important;
   }
   [class*="st-key-isolate_upload_"] [data-testid="stWidgetLabel"] {
     position: absolute !important;
@@ -820,21 +1012,20 @@ st.html(
     white-space: nowrap !important;
     border: 0 !important;
   }
-  /* Shared track with YouTube box: same padding, 2.5rem plus, 1rem gap.
-     justify-content:center made each group's plus sit at a different x. */
+  /* Recessed macOS Drop Well for local audio/video files. */
   [class*="st-key-isolate_upload_"] [data-testid="stFileUploaderDropzone"] {
     box-sizing: border-box !important;
-    /* Shorter than 11rem so title + tabs + two tiles + Continue fit one viewport. */
     min-height: 7.25rem !important;
-    border-radius: 0.75rem !important;
-    border: 1px dashed color-mix(in srgb, var(--color-text-primary, #e7e5e4) 34%, transparent) !important;
-    background: var(--color-bg-raised, #2A4467) !important;
+    border-radius: 14px !important;
+    border: 1px dashed color-mix(in srgb, var(--color-text-primary, #F5F5F7) 20%, transparent) !important;
+    background: var(--color-bg-inset, #131315) !important;
     display: flex !important;
     align-items: center !important;
     justify-content: flex-start !important;
     gap: 1rem !important;
-    padding: 1.25rem 2rem !important;
+    padding: 1.35rem 1.5rem !important;
     cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease !important;
   }
   /* Streamlit's inner row is flex:1 / flex-start. Do not restyle the
      instructions node: a row here puts title + file types on one line.
@@ -854,26 +1045,36 @@ st.html(
     gap: 0 !important;
   }
   [class*="st-key-isolate_upload_"] [data-testid="stFileUploaderDropzone"]:hover {
-    border-color: color-mix(in srgb, var(--color-accent-primary, #f6ad49) 72%, var(--color-text-primary, #e7e5e4)) !important;
+    border-color: color-mix(in srgb, var(--color-accent-primary, #f6ad49) 65%, var(--color-text-primary, #F5F5F7)) !important;
+    background: var(--color-bg-raised, #262629) !important;
   }
   [class*="st-key-isolate_upload_"] [data-testid="stFileUploaderDropzone"]:focus-within {
     outline: 2px solid var(--color-accent-primary, #f6ad49) !important;
     outline-offset: 3px !important;
   }
   [class*="st-key-isolate_upload_"] [data-testid="stFileUploaderDropzone"]:has([data-testid="stFileUploaderDropzoneInstructions"]) [data-testid="stBaseButton-secondary"] {
+    position: relative !important;
     width: 2.5rem !important;
     min-width: 2.5rem !important;
     height: 2.5rem !important;
     min-height: 2.5rem !important;
     padding: 0 !important;
-    border: 0 !important;
-    border-radius: 999px !important;
+    border: 1px solid var(--color-border-subtle, rgba(255, 255, 255, 0.09)) !important;
+    border-radius: 10px !important;
     box-shadow: none !important;
     color: transparent !important;
-    background:
-      linear-gradient(var(--color-accent-primary, #f6ad49), var(--color-accent-primary, #f6ad49)) center / 0.85rem 2px no-repeat,
-      linear-gradient(var(--color-accent-primary, #f6ad49), var(--color-accent-primary, #f6ad49)) center / 2px 0.85rem no-repeat,
-      color-mix(in srgb, var(--color-text-primary, #e7e5e4) 14%, transparent) !important;
+    background: var(--color-bg-raised, #262629) !important;
+  }
+  [class*="st-key-isolate_upload_"] [data-testid="stFileUploaderDropzone"]:has([data-testid="stFileUploaderDropzoneInstructions"]) [data-testid="stBaseButton-secondary"]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 1.25rem;
+    height: 1.25rem;
+    background-color: var(--color-accent-primary, #f6ad49);
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4'/%3E%3Cpolyline points='17 8 12 3 7 8'/%3E%3Cline x1='12' x2='12' y1='3' y2='15'/%3E%3C/svg%3E") center / 1.25rem 1.25rem no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4'/%3E%3Cpolyline points='17 8 12 3 7 8'/%3E%3Cline x1='12' x2='12' y1='3' y2='15'/%3E%3C/svg%3E") center / 1.25rem 1.25rem no-repeat;
   }
   [class*="st-key-isolate_upload_"] [data-testid="stFileUploaderDropzone"]:has([data-testid="stFileUploaderDropzoneInstructions"]) [data-testid="stBaseButton-secondary"] * {
     opacity: 0 !important;
@@ -886,7 +1087,7 @@ st.html(
     align-items: flex-start !important;
     justify-content: center !important;
     width: auto !important;
-    gap: 0.15rem !important;
+    gap: 0.2rem !important;
     margin: 0 !important;
   }
   [class*="st-key-isolate_upload_"] [data-testid="stFileUploaderDropzoneInstructions"] > * {
@@ -898,37 +1099,39 @@ st.html(
   }
   [class*="st-key-isolate_upload_"] [data-testid="stFileUploaderDropzoneInstructions"]::before {
     content: "Drop or select files here";
-    font-size: 1rem;
-    font-weight: 650;
+    font-size: 0.95rem;
+    font-weight: 600;
+    letter-spacing: -0.01em;
     line-height: 1.3;
-    color: var(--color-text-primary, #e7e5e4);
+    color: var(--color-text-primary, #F5F5F7);
   }
   [class*="st-key-isolate_upload_"] [data-testid="stFileUploaderDropzoneInstructions"]::after {
     content: "MP3, WAV, FLAC, M4A, MP4, MOV, WEBM, MKV";
-    font-size: 0.82rem;
-    font-weight: 450;
-    line-height: 1.3;
-    color: color-mix(in srgb, var(--color-text-primary, #e7e5e4) 78%, transparent);
+    font-size: 0.8rem;
+    font-weight: 400;
+    line-height: 1.35;
+    color: var(--color-text-muted, #98989D);
   }
+  /* Apple Spotlight / Music search-bar trigger for YouTube (solid hairline, never a dashed dropzone). */
   .st-key-isolate_youtube_search_open_btn button,
   [data-testid="stElementContainer"]:has(.st-key-isolate_youtube_search_open_btn) button {
     box-sizing: border-box !important;
-    min-height: 7.25rem !important;
+    min-height: 3.5rem !important;
     height: auto !important;
     width: 100% !important;
-    border-radius: 0.75rem !important;
-    border: 1px dashed color-mix(in srgb, var(--color-text-primary, #e7e5e4) 34%, transparent) !important;
-    background: var(--color-bg-raised, #2A4467) !important;
-    color: var(--color-text-primary, #e7e5e4) !important;
+    border-radius: 12px !important;
+    border: 1px solid var(--color-border-subtle, rgba(255, 255, 255, 0.09)) !important;
+    background: var(--color-bg-raised, #262629) !important;
+    color: var(--color-text-primary, #F5F5F7) !important;
     display: flex !important;
     flex-direction: row !important;
     align-items: center !important;
     justify-content: flex-start !important;
-    gap: 1rem !important;
-    padding: 1.25rem 2rem !important;
+    gap: 0.85rem !important;
+    padding: 0.7rem 1.15rem !important;
     white-space: normal !important;
-    font-size: 1rem !important;
-    font-weight: 650 !important;
+    font-size: 0.9375rem !important;
+    font-weight: 500 !important;
     box-shadow: none !important;
   }
   .st-key-isolate_youtube_search_open_btn button > * {
@@ -944,18 +1147,27 @@ st.html(
   }
   .st-key-isolate_youtube_search_open_btn button::before {
     content: "";
-    width: 2.5rem;
-    height: 2.5rem;
-    flex: 0 0 2.5rem;
-    border-radius: 999px;
-    background:
-      linear-gradient(var(--color-accent-primary, #f6ad49), var(--color-accent-primary, #f6ad49)) center / 0.85rem 2px no-repeat,
-      linear-gradient(var(--color-accent-primary, #f6ad49), var(--color-accent-primary, #f6ad49)) center / 2px 0.85rem no-repeat,
-      color-mix(in srgb, var(--color-text-primary, #e7e5e4) 14%, transparent);
+    width: 1.25rem;
+    height: 1.25rem;
+    flex: 0 0 1.25rem;
+    background-color: var(--color-text-muted, #98989D);
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cline x1='21' x2='16.65' y1='21' y2='16.65'/%3E%3C/svg%3E") center / 1.15rem 1.15rem no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cline x1='21' x2='16.65' y1='21' y2='16.65'/%3E%3C/svg%3E") center / 1.15rem 1.15rem no-repeat;
+  }
+  .st-key-isolate_youtube_search_open_btn button::after {
+    content: "";
+    width: 0.9rem;
+    height: 0.9rem;
+    flex: 0 0 0.9rem;
+    margin-left: auto;
+    background-color: var(--color-text-muted, #98989D);
+    opacity: 0.7;
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='9 18 15 12 9 6'/%3E%3C/svg%3E") center / 0.9rem 0.9rem no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='9 18 15 12 9 6'/%3E%3C/svg%3E") center / 0.9rem 0.9rem no-repeat;
   }
   .st-key-isolate_youtube_search_open_btn button:hover {
-    border-color: color-mix(in srgb, var(--color-accent-primary, #f6ad49) 72%, var(--color-text-primary, #e7e5e4)) !important;
-    background: color-mix(in srgb, var(--color-accent-primary, #f6ad49) 8%, var(--color-bg-deepest, #192542)) !important;
+    border-color: color-mix(in srgb, var(--color-text-primary, #F5F5F7) 20%, transparent) !important;
+    background: var(--color-bg-highlight, #323236) !important;
   }
   .st-key-isolate_youtube_search_open_btn button:focus-visible {
     outline: 2px solid var(--color-accent-primary, #f6ad49) !important;
@@ -969,19 +1181,20 @@ st.html(
     margin: 0 !important;
     text-align: left !important;
     white-space: normal !important;
-    font-size: 1rem !important;
-    font-weight: 650 !important;
+    font-size: 0.9375rem !important;
+    font-weight: 500 !important;
+    letter-spacing: -0.01em !important;
     line-height: 1.3 !important;
-    color: var(--color-text-primary, #e7e5e4) !important;
+    color: var(--color-text-primary, #F5F5F7) !important;
   }
   .st-key-isolate_youtube_search_open_btn button p::after {
     content: "Find a public video by song or artist";
     display: block;
-    margin-top: 0.15rem;
-    font-size: 0.82rem;
-    font-weight: 450;
+    margin-top: 0.1rem;
+    font-size: 0.78rem;
+    font-weight: 400;
     line-height: 1.3;
-    color: color-mix(in srgb, var(--color-text-primary, #e7e5e4) 78%, transparent);
+    color: var(--color-text-muted, #98989D);
   }
   .st-key-isolate_source_entry [data-testid="stFileUploader"],
   .st-key-isolate_source_entry [data-testid="stFileUploaderDropzone"],
@@ -1016,6 +1229,13 @@ st.html(
   [data-testid="stDialog"] [class*="st-key-isolate_youtube_hit_"] img {
     aspect-ratio: 16 / 9;
     object-fit: cover;
+  }
+  /* Search thumbnails take a few seconds; hold their 16:9 box in a faint tint so
+     results do not sit blank and then jump when the pictures arrive. */
+  [data-testid="stDialog"] [data-testid="stImage"] img {
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+    background-color: color-mix(in srgb, currentColor 10%, transparent);
   }
   [data-testid="stDialog"] [class*="st-key-isolate_youtube_hit_"] [data-testid="stMarkdown"]:not(:has([data-testid="stCaptionContainer"])) p {
     display: -webkit-box;
@@ -1063,9 +1283,12 @@ st.html(
     overflow-x: hidden !important;
     overflow-y: auto !important;
     z-index: 95 !important;
-    background: var(--color-bg-deepest, #192542) !important;
-    box-shadow: 0 10px 32px rgba(0, 0, 0, 0.38);
-    border-radius: 0.75rem;
+    background: color-mix(in srgb, var(--color-bg-raised, #262629) 92%, transparent) !important;
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid var(--color-border-subtle, rgba(255, 255, 255, 0.09)) !important;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.44);
+    border-radius: 12px;
   }
   .st-key-isolate_queue_float [data-testid="stHorizontalBlock"] {
     flex-wrap: wrap !important;
@@ -1153,27 +1376,29 @@ st.html(
     margin-top: 0.15rem;
     margin-bottom: 0.15rem;
   }
-  /* New / Mixer / Queue: large, distinguishable, visible across both themes */
+  /* New / Mixer / Queue: sleek Apple-style tabs */
   section.main [data-testid="stTabs"] {
-    gap: 0.4rem;
+    gap: 0.25rem;
   }
   section.main [data-testid="stTabs"] button {
-    font-weight: 700 !important;
-    font-size: 1.4rem !important;
+    font-weight: 500 !important;
+    font-size: 0.9rem !important;
     line-height: 1.3 !important;
-    min-height: 52px !important;
-    padding: 0.8rem 1.6rem !important;
-    border-radius: 10px !important;
-    color: var(--color-text-primary, inherit) !important;
-    background: var(--color-bg-raised, transparent) !important;
-    border: 1px solid var(--color-border-subtle, rgba(128, 128, 128, 0.35)) !important;
-    margin: 0.15rem 0 !important;
+    min-height: 36px !important;
+    padding: 0.45rem 0.95rem !important;
+    border-radius: 8px !important;
+    color: var(--color-text-secondary, inherit) !important;
+    background: transparent !important;
+    border: 1px solid transparent !important;
+    margin: 0.1rem 0 !important;
   }
   section.main [data-testid="stTabs"] button:hover {
     color: var(--color-text-primary, inherit) !important;
+    background: var(--color-bg-raised, transparent) !important;
   }
   section.main [data-testid="stTabs"] button[aria-selected="true"] {
-    color: #192542 !important;
+    color: #141416 !important;
+    font-weight: 600 !important;
     background: var(--color-accent-primary, #f6ad49) !important;
     border-color: var(--color-accent-primary, #f6ad49) !important;
     box-shadow: 0 0 0 1px var(--color-accent-primary, #f6ad49) inset;
@@ -1201,6 +1426,22 @@ st.html(
   document.addEventListener("mouseup", clearSidebarSelection);
 })();
 (function () {
+  /* A press inside an iframe never reaches this page, so an open popover stayed
+     over the mixer and over the next song. */
+  if (window.__attPopoverIframeClose) return;
+  window.__attPopoverIframeClose = true;
+  window.addEventListener("blur", function () {
+    setTimeout(function () {
+      var active = document.activeElement;
+      if (!active || active.tagName !== "IFRAME") return;
+      if (!document.querySelector('[data-testid="stPopoverBody"]')) return;
+      if (active.closest('[data-testid="stPopoverBody"]')) return;
+      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      document.body.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    }, 0);
+  });
+})();
+(function () {
   /* Streamlit sets iframe title to the component path (e.g. ui.home_component
      .audio_tools_home). That reads as a debug tooltip over Home; clear it. */
   if (window.__attClearHomeIframeTitle) return;
@@ -1222,48 +1463,6 @@ st.html(
     attributeFilter: ["title"],
   });
 })();
-(function () {
-  if (window.__attSettingsMenuItem) return;
-  window.__attSettingsMenuItem = true;
-  var ITEM_ID = "stMainMenuItem-app-settings";
-
-  function settingsLink() {
-    var links = document.querySelectorAll('[data-testid="stSidebarNavLink"]');
-    for (var i = 0; i < links.length; i++) {
-      if ((links[i].textContent || "").replace(/\\s+/g, " ").trim() === "Settings") {
-        return links[i];
-      }
-    }
-    return null;
-  }
-
-  function ensureItem() {
-    var pop = document.querySelector('[data-testid="stMainMenuPopover"]');
-    if (!pop || pop.querySelector('[data-testid="' + ITEM_ID + '"]')) return;
-    var sample = pop.querySelector('[data-testid="stMainMenuItem-about"]');
-    var list = sample && sample.parentElement;
-    if (!sample || !list) return;
-    var btn = sample.cloneNode(true);
-    btn.setAttribute("data-testid", ITEM_ID);
-    var label = btn.querySelector('[data-testid="stMainMenuItemLabel"]');
-    if (label) label.textContent = "Settings";
-    else btn.textContent = "Settings";
-    btn.addEventListener("click", function (event) {
-      event.preventDefault();
-      event.stopPropagation();
-      var link = settingsLink();
-      var menuBtn = document.querySelector('[data-testid="stMainMenuButton"]');
-      if (menuBtn && menuBtn.getAttribute("aria-expanded") === "true") menuBtn.click();
-      if (link) link.click();
-    });
-    list.insertBefore(btn, sample);
-  }
-
-  new MutationObserver(ensureItem).observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-  });
-})();
 </script>
 <script>
 (function () {
@@ -1275,7 +1474,7 @@ st.html(
     var lower = trimmed.toLowerCase();
     if (lower.indexOf("script") !== -1) return false;
     if (lower.indexOf("foreignobject") !== -1) return false;
-    if (/\son[a-z]+\s*=/.test(lower)) return false;
+    if (/\\son[a-z]+\\s*=/.test(lower)) return false;
     return true;
   }
   function paintChord(data) {
@@ -1441,6 +1640,8 @@ _MODE_SWITCH_HTML = """
     pointer-events: auto !important;
     cursor: wait;
     animation: audiotools-dim-in 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
+    /* Clicks are blocked at once; the scrim shows only for a slow switch. */
+    animation-delay: 0.3s;
   }
   html:has(.audiotools-mode-switch) body .audiotools-mode-switch,
   html:has(.audiotools-mode-switch) body .audiotools-mode-switch * {
@@ -1453,11 +1654,11 @@ _MODE_SWITCH_HTML = """
     align-items: center;
     gap: 0.7rem;
     padding: 1.15rem 1.4rem 1rem;
-    border-radius: 16px;
+    border-radius: 14px;
     position: relative;
-    background: var(--color-bg-deepest, #192542);
-    border: 1px solid color-mix(in srgb, var(--color-accent-primary, #f6ad49) 55%, transparent);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    background: var(--color-bg-raised, #262629);
+    border: 1px solid var(--color-border-subtle, rgba(255, 255, 255, 0.12));
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
   }
   .audiotools-gear {
     width: 28px;
@@ -1469,7 +1670,8 @@ _MODE_SWITCH_HTML = """
   }
   @media (prefers-reduced-motion: reduce) {
     .audiotools-mode-switch {
-      animation: none;
+      /* No fade, same wait: an instant scrim would flash on every quick switch. */
+      animation: audiotools-dim-in 0.01s steps(1) 0.3s both;
     }
     .audiotools-gear {
       animation: none;
@@ -1500,13 +1702,15 @@ else:
 
 # Load and inject theme (must be before pg.run so iframe components get correct vars)
 load_theme_state(st.session_state)
+if apply_native_theme(st.session_state):
+    st.rerun()
 theme_css = build_theme_css_vars(st.session_state)
 st.html(f"<style>{theme_css}</style>")
 from ui.design_tokens import home_flag_css, lockup_html, ui_v2_enabled
 
 if ui_v2_enabled():
     st.html('<div class="att-shell-v2" hidden></div>')
-    st.html("<style>" + home_flag_css() + "</style>")
+    st.html("<style>" + home_flag_css(get_effective_theme_mode(st.session_state)) + "</style>")
     with st.sidebar:
         st.html(lockup_html())
 
@@ -1517,6 +1721,23 @@ def _persist_mode() -> None:
     st.session_state["_ui_mode_switching"] = True
     write_ui_mode(_ui_state_path, st.session_state.get(UI_MODE_KEY))
 
+
+def _persist_debug_mode() -> None:
+    write_debug_telemetry_mode(_ui_state_path, bool(st.session_state.get(DEBUG_TELEMETRY_UI_KEY)))
+
+
+_pages = Path(__file__).parent / "pages"
+_nav = [
+    st.Page(str(_pages / "home.py"), title="Home", default=True),
+    st.Page(str(_pages / "isolate.py"), title="Audio Isolation"),
+    st.Page(str(_pages / "youtube_audio.py"), title="YouTube to MP3"),
+    # Left out of the sidebar until its tabs can be trusted; it still opens by address.
+    st.Page(str(_pages / "tab_pdf.py"), title="Tab PDF (demo)", visibility="hidden"),
+    st.Page(str(_pages / "settings.py"), title="Settings"),
+]
+# Before any widget: until pages are declared, Streamlit files widgets under the
+# page rather than the app, and the Lite/Pro choice was lost on the first page change.
+pg = st.navigation(_nav)
 
 # Lite auto-profiles speed/device/guitar from RAM/GPU; Pro exposes every control.
 # Same shared engine either way. Seeded from disk before the radio instantiates
@@ -1534,7 +1755,26 @@ st.sidebar.radio(
         "and keeps your current work."
     ),
 )
+load_debug_telemetry_mode(st.session_state, _ui_state_path)
+st.sidebar.toggle(
+    "Debug mode",
+    key=DEBUG_TELEMETRY_UI_KEY,
+    on_change=_persist_debug_mode,
+    help=(
+        "Capture every pipeline step, logs, jobs, and split diagnostics into a "
+        "downloadable Debug Pack (.zip) for troubleshooting or sharing with an agent."
+    ),
+)
+_dbg_slot = (
+    st.sidebar.container(key="sidebar_debug_drawer")
+    if bool(st.session_state.get(DEBUG_TELEMETRY_UI_KEY))
+    else None
+)
+st.session_state.pop("_sidebar_debug_slot", None)
 st.sidebar.caption(_DEMO_BLURB)
+start_daily_check()
+if _newer := available_update():
+    st.sidebar.link_button(f"Get version {_newer}", RELEASES_URL, width="stretch")
 
 
 def _streamlit_page_name() -> str:
@@ -1594,6 +1834,10 @@ def _analysis_status_body() -> None:
     token = analysis_status_token(status)
     previous = st.session_state.get("_analysis_status_token")
     st.session_state["_analysis_status_token"] = token
+    # A whole-page run is drawing this status already, and may be carrying a click:
+    # restarting it before Home is drawn made Streamlit drop that click.
+    if st.session_state.pop("_analysis_status_page_run", False):
+        return
     if analysis_status_should_refresh_page(_streamlit_page_name(), token, previous if isinstance(previous, str) else None):
         st.rerun()
 
@@ -1614,21 +1858,12 @@ def _mount_analysis_status() -> None:
         active_seconds=ANALYSIS_POLL_ACTIVE_SECONDS,
         idle_seconds=ANALYSIS_POLL_IDLE_SECONDS,
     )
+    st.session_state["_analysis_status_page_run"] = True
     st.fragment(_analysis_status_body, run_every=interval)()
 
 
 _mount_analysis_status()
 
-_pages = Path(__file__).parent / "pages"
-_nav = [
-    st.Page(str(_pages / "home.py"), title="Home", default=True),
-    st.Page(str(_pages / "isolate.py"), title="Audio Isolation"),
-    st.Page(str(_pages / "youtube_audio.py"), title="YouTube to MP3"),
-    # Always listed. The page itself carries the unfinished-product warning —
-    # hiding it in Lite made the sidebar look broken when users switched modes.
-    st.Page(str(_pages / "tab_pdf.py"), title="Tab PDF (demo)"),
-    st.Page(str(_pages / "settings.py"), title="Settings"),
-]
 
 def _start_background_analysis() -> None:
     if os.environ.get("PYTEST_CURRENT_TEST"):
@@ -1641,17 +1876,207 @@ def _start_background_analysis() -> None:
         logger.debug("Background analysis did not start", exc_info=True)
 
 
+def _render_global_sidebar_debug_drawer(
+    slot: Any,
+    *,
+    page_name: str,
+    page_error_tb: str | None = None,
+) -> None:
+    """Universal sidebar Debug Pack exporter available on every page."""
+    from audio_to_tab.debug_telemetry import (
+        compute_quick_split_autopsy,
+        export_run_debug_bundle,
+    )
+    from ui.common import list_recent_runs
+    from ui.desktop_export import (
+        default_export_dir,
+        export_song_dir,
+        open_path_in_os,
+        sanitize_export_name,
+    )
+    scope_labels = {"general": "General", "lead_rhythm": "Lead / Rhythm"}
+    if st.session_state.get("debug_pack_scope") not in scope_labels:
+        st.session_state["debug_pack_scope"] = "general"
+
+    active_run = str(st.session_state.get("isolate_run_dir") or "").strip()
+    active_title = str(st.session_state.get("isolate_base_name") or "").strip()
+    runs = sorted(
+        [
+            *list_recent_runs("isolate", limit=10),
+            *list_recent_runs("tab_pdf", limit=5),
+        ],
+        key=lambda r: float(r.get("created_at") or 0.0),
+        reverse=True,
+    )[:10]
+    target_choices: list[tuple[str, str | None, str]] = []
+    if active_run and Path(active_run).is_dir():
+        target_choices.append(
+            (f"auto_active", active_run, f"Current: {(active_title or Path(active_run).name)[:24]}")
+        )
+    elif runs:
+        newest_dir = str(runs[0].get("run_dir") or "")
+        newest_title = str(runs[0].get("title") or Path(newest_dir).name)
+        target_choices.append(("auto_latest", newest_dir, f"Latest: {newest_title[:24]}"))
+    for idx, row in enumerate(runs):
+        rdir = str(row.get("run_dir") or "")
+        if not rdir or any(c[1] == rdir for c in target_choices):
+            continue
+        rtitle = str(row.get("title") or Path(rdir).name)
+        target_choices.append((f"run_{idx}", rdir, rtitle[:28]))
+    target_choices.append(("session_only", None, "Session / jobs & logs only"))
+
+    choice_map = {cid: (rdir, label) for cid, rdir, label in target_choices}
+    ids = [cid for cid, _, _ in target_choices]
+
+    with slot:
+        st.caption("Debug pack")
+        scope = st.segmented_control(
+            "Scope",
+            options=list(scope_labels),
+            format_func=lambda k: scope_labels[k],
+            key="debug_pack_scope",
+            label_visibility="collapsed",
+        )
+        scope = scope if scope in scope_labels else "general"
+
+        picked_id = st.selectbox(
+            "Target",
+            options=ids,
+            format_func=lambda cid: choice_map[cid][1],
+            key="debug_pack_target_id",
+            label_visibility="collapsed",
+        )
+        selected_run_str, selected_label = choice_map.get(picked_id, (None, "Session"))
+        selected_run = Path(selected_run_str) if selected_run_str and Path(selected_run_str).is_dir() else None
+        base_name = (
+            active_title
+            if (selected_run and active_run and str(selected_run) == active_run and active_title)
+            else (
+                next((str(r.get("title") or "") for r in runs if str(r.get("run_dir") or "") == str(selected_run)), "")
+                or (selected_run.name if selected_run else "audio_tools_session")
+            )
+        )
+
+        if page_error_tb:
+            st.caption("This page error will be included in the pack.")
+        elif selected_run is not None:
+            aut = compute_quick_split_autopsy(selected_run)
+            diag = aut.get("diagnostics_summary") or {}
+            if scope == "lead_rhythm":
+                bits = [
+                    str(diag.get("method") or "none"),
+                    str(diag.get("reason_code") or diag.get("outcome") or "n/a"),
+                    f"corr {aut.get('guitar_corr_lr', 'n/a')}",
+                ]
+                if aut.get("has_split"):
+                    l_pct = float(aut.get("lead_energy_share") or 0.0) * 100.0
+                    r_pct = float(aut.get("rhythm_energy_share") or 0.0) * 100.0
+                    bits.append(f"Lead {l_pct:.0f}% / Rhythm {r_pct:.0f}%")
+                flags = aut.get("anomaly_flags") or []
+                if flags:
+                    bits.append(f"{len(flags)} flag(s)")
+                st.caption(" · ".join(bits))
+            else:
+                st.caption(
+                    f"{diag.get('reason_code') or 'no split file'} · "
+                    f"corr {aut.get('guitar_corr_lr', 'n/a')}"
+                )
+
+        user_note = st.text_area(
+            "What went wrong?",
+            key="debug_agent_user_note",
+            height=68,
+            placeholder="Optional note for the pack.",
+        )
+
+        if st.button(
+            "Download Debug Pack",
+            key="debug_sidebar_export_pack",
+            type="primary",
+            width="stretch",
+        ):
+            try:
+                raw_export_dir = st.session_state.get("isolate_export_dir")
+                export_root = (
+                    Path(str(raw_export_dir)).expanduser()
+                    if raw_export_dir
+                    else default_export_dir()
+                )
+                dest_dir = export_song_dir(export_root, str(base_name))
+                is_active = bool(selected_run and active_run and str(selected_run) == active_run)
+                with st.spinner("Packing debug pack…"):
+                    res = export_run_debug_bundle(
+                        selected_run,
+                        export_dir=dest_dir,
+                        data_dir=DATA_DIR,
+                        base_name=str(base_name),
+                        artifacts=st.session_state.get("isolate_artifacts") if is_active else None,
+                        live_mixer_state=(
+                            dict(st.session_state.get("isolate_mixer_state") or {})
+                            if is_active
+                            else None
+                        ),
+                        ui_session_summary={
+                            "active_page": page_name or "home",
+                            "ui_mode": st.session_state.get(UI_MODE_KEY),
+                            "target_label": selected_label,
+                        },
+                        tester_note=str(user_note or ""),
+                        focus_timestamp="",
+                        include_audio_probes=True,
+                        use_basic_pitch=(scope == "lead_rhythm"),
+                        scope=scope,
+                        page_error_tb=page_error_tb,
+                    )
+                exported = Path(str(res.get("exported_path") or res.get("bundle_path")))
+                open_path_in_os(exported.parent)
+                st.session_state["debug_last_pack_path"] = str(exported)
+                st.session_state["debug_last_pack_name"] = exported.name
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Debug Pack failed: {exc}")
+
+        if saved_path := st.session_state.get("debug_last_pack_path"):
+            p = Path(str(saved_path))
+            st.caption(f"Saved {p.name}")
+            if p.is_file():
+                st.download_button(
+                    "Save a copy",
+                    data=p.read_bytes(),
+                    file_name=sanitize_export_name(p.stem) + ".zip",
+                    mime="application/zip",
+                    key="debug_sidebar_browser_dl",
+                    width="stretch",
+                )
+
+
 _start_background_analysis()
-pg = st.navigation(_nav)
 _mode_switching = bool(st.session_state.pop("_ui_mode_switching", False))
 _mode_switch_slot = st.empty()
 if _mode_switching:
     _mode_switch_slot.html(_MODE_SWITCH_HTML)
+_page_error_tb: str | None = None
 try:
     pg.run()
+except Exception:
+    # The last resort. Without it the page becomes a Python traceback.
+    _page_error_tb = traceback.format_exc()
+    logger.exception("A page failed to draw")
+    with st.container(key="att_page_error"):
+        st.error("Something went wrong on this page. Your saved songs are not affected.")
+        if st.button("Try again", key="att_page_retry", type="primary"):
+            st.rerun()
+        with st.expander("Details for a bug report"):
+            st.code(_page_error_tb, language=None)
 finally:
     _publish_analysis_foreground()
     if _nav_requested:
         _nav_overlay_slot.empty()
     if _mode_switching:
         _mode_switch_slot.empty()
+if bool(st.session_state.get(DEBUG_TELEMETRY_UI_KEY)) and _dbg_slot is not None:
+    _render_global_sidebar_debug_drawer(
+        _dbg_slot,
+        page_name=_streamlit_page_name(),
+        page_error_tb=_page_error_tb,
+    )

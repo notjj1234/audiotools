@@ -1,42 +1,44 @@
 ---
 name: Audio Tools (desktop)
-description: A free, local stem-separation and practice app. Navy ground, amber signal, nothing moves unless you moved it.
+description: A free, local stem-separation and practice app. Apple Studio Dark surfaces, surgical amber signal, nothing moves unless you moved it.
 colors:
-  navy: "#192542"
-  navy-card: "#2A4467"
-  navy-highlight: "#35557C"
-  navy-inset: "#142033"
+  ground: "#1C1C1E"
+  sidebar: "#161618"
+  raised: "#262629"
+  highlight: "#323236"
+  inset: "#131315"
   amber: "#F6AD49"
-  amber-hover: "#FFAB0F"
-  text: "#F4F7FB"
-  text-secondary: "#D5DEEA"
-  text-muted: "#B7C3D4"
-  hairline: "rgba(168, 184, 204, 0.28)"
-  danger: "#E85D5D"
+  amber-hover: "#FFBA5C"
+  on-accent: "#141416"
+  text: "#F5F5F7"
+  text-secondary: "#C7C7CC"
+  text-muted: "#98989D"
+  hairline: "rgba(255, 255, 255, 0.09)"
+  danger: "#FF453A"
 typography:
   title:
-    fontFamily: "Satoshi, system-ui, sans-serif"
-    fontSize: "3rem"
-    fontWeight: 700
-    lineHeight: 1.1
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', Satoshi, system-ui, sans-serif"
+    fontSize: "1.35rem"
+    fontWeight: 600
+    lineHeight: 1.25
   section:
-    fontFamily: "Satoshi, system-ui, sans-serif"
-    fontSize: "1.375rem"
-    fontWeight: 700
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', Satoshi, system-ui, sans-serif"
+    fontSize: "1.125rem"
+    fontWeight: 600
     lineHeight: 1.3
   body:
-    fontFamily: "Satoshi, system-ui, sans-serif"
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', Satoshi, system-ui, sans-serif"
     fontSize: "1rem"
     fontWeight: 400
     lineHeight: 1.5
   caption:
-    fontFamily: "Satoshi, system-ui, sans-serif"
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', Satoshi, system-ui, sans-serif"
     fontSize: "0.875rem"
     fontWeight: 400
     lineHeight: 1.45
 rounded:
-  sm: "4px"
-  md: "8px"
+  sm: "5px"
+  md: "7px"
   lg: "10px"
 spacing:
   xs: "4px"
@@ -46,18 +48,18 @@ spacing:
 components:
   button-primary:
     backgroundColor: "{colors.amber}"
-    textColor: "{colors.navy}"
+    textColor: "{colors.on-accent}"
     rounded: "{rounded.md}"
   button-secondary:
-    backgroundColor: "{colors.navy-card}"
+    backgroundColor: "{colors.raised}"
     textColor: "{colors.text}"
     rounded: "{rounded.md}"
   card:
-    backgroundColor: "{colors.navy-card}"
+    backgroundColor: "{colors.raised}"
     textColor: "{colors.text}"
     rounded: "{rounded.lg}"
   panel-inset:
-    backgroundColor: "{colors.navy-inset}"
+    backgroundColor: "{colors.inset}"
     textColor: "{colors.text}"
     rounded: "{rounded.sm}"
 ---
@@ -68,27 +70,28 @@ Scope: the desktop Streamlit app (`ui/`) and its three iframe components (`ui/mi
 
 ## Overview
 
-A practice tool for one musician at their own computer. The interface is an instrument, not a dashboard: one navy surface, one amber signal, and one obvious next step on every screen. It should feel calm and immediate. Clutter is folded away rather than deleted, so Pro users still reach every control.
+A practice tool for one musician at their own computer. The interface is an instrument, not a dashboard: Apple Studio Dark neutral surfaces, one surgical amber signal, and one obvious next step on every screen. It should feel calm and immediate. Clutter is folded away rather than deleted, so Pro users still reach every control.
 
 Three rules carry the system:
 
 1. **One primary action per state.** Audio Isolation is always in exactly one of four states, each with one amber button: Drop (pick a file), Choose (Separate), Working (watch one card), Mix (play).
 2. **Nothing moves unless the user moved it.** No idle reruns, no banners in page flow, no iframe height steps, and no scroll jumps the user did not ask for.
-3. **Amber means "this one".** It marks the primary action, the current selection and headings. It is never body text.
+3. **Amber means "this one".** It marks the primary action, active playhead/progress, links, and focus rings — never headings or passive filter chips.
 
 ## Colors
 
-The owner chose the palette, and it is binding (`PRODUCT.md`). The tokens live in `ui/theme_presets.py` (`TYRIAN_BASE_DARK`, the default preset) and `ui/design_tokens.py` (Home). Iframes receive them as `themeVars` and read them through `iframe-theme.css`.
+The tokens live in `ui/theme_presets.py` (`TYRIAN_BASE_DARK` / `TYRIAN_BASE_LIGHT`, the default preset) and `ui/design_tokens.py` (Home). Iframes receive them as `themeVars` and read them through `iframe-theme.css`.
 
 ### Primary
-- **Amber `#F6AD49`**: the primary button fill, the selected tile, the active tab indicator, headings and links.
+- **Amber `#F6AD49`** (hover `#FFBA5C`, ink `#141416`): the primary button fill, the selected tile, the active tab indicator, active playhead/progress, and links.
 
-### Neutral
-- **Navy `#192542`**: the page ground.
-- **Navy card `#2A4467`**: cards, inputs, secondary buttons, the drop and YouTube tiles.
-- **Navy highlight `#35557C`**: hover, and the selected span in the region picker.
-- **Navy inset `#142033`**: waveforms and the metronome panel, the recessed surfaces.
-- **Text `#F4F7FB`**, **secondary `#D5DEEA`**, **muted `#B7C3D4`**: body, labels and captions. Each clears 8:1 on navy.
+### Neutral (Studio Dark / macOS Light)
+- **Ground `#1C1C1E`** (Light `#F5F5F7`): the main page canvas.
+- **Sidebar `#161618`** (Light `#ECECEE`): the source-list sidebar rail with a `1px` right hairline.
+- **Raised `#262629`** (Light `#FFFFFF`): cards, inputs, secondary buttons, and popovers.
+- **Highlight `#323236`** (Light `#E5E5EA`): hover, active neutral segments, and the selected span in the region picker.
+- **Inset `#131315`** (Light `#E8E8ED`): drop wells, segmented tracks, waveforms, and the metronome panel.
+- **Text `#F5F5F7`**, **secondary `#C7C7CC`**, **muted `#98989D`** (Light `#1D1D1F` / `#3A3A3C` / `#636366`): headings, body, labels, and captions. Each clears WCAG AA on ground.
 
 ### Named Rules
 - **No green, no near-black.** The old Forest values (`#0a0f0a`, `#141a14`, teal overlays) are fallbacks only. If one shows on screen, a component is not applying `themeVars`. The one exception is the fixed signal set (`--color-signal-low` teal `#4ecdc4`, mid `#ffcc53`, high `#ff6b6b`), which is colour-blind safe and theme-independent; the metronome lane uses it on purpose.
@@ -97,11 +100,11 @@ The owner chose the palette, and it is binding (`PRODUCT.md`). The tokens live i
 
 ## Typography
 
-Satoshi, bundled from `ui/fonts/` (never a CDN). One family carries everything.
+Apple-native SF Pro (`-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display"`) on macOS, falling back to bundled Satoshi from `ui/fonts/` on Windows/Linux (never a CDN).
 
 ### Hierarchy
-- **Title** (3rem, bold, amber): the page name only.
-- **Section** (1.375rem, bold, amber): for example "Section (optional)" and "Separate tracks".
+- **Title** (1.35rem, semibold 600, primary text `#F5F5F7` / `#1D1D1F`, tight tracking `-0.02em`): window/page headers.
+- **Section** (1.125rem, semibold 600, primary text): section headings such as "Section (optional)" and "Separate tracks".
 - **Body** (1rem, text): labels and controls.
 - **Caption** (0.875rem, muted): at most two per state. Explanations go in `help=` tooltips.
 - Time, percent and ETA text uses `font-variant-numeric: tabular-nums` so ticking digits never change width.
@@ -122,7 +125,7 @@ Flat surfaces separated by tone (navy → card → highlight, with inset for rec
 
 ## Shapes
 
-An 8px radius on buttons and inputs, 10px on cards and floating panels, and 4px inside iframes. Dashed 1px borders mark drop targets only.
+An 8px radius on buttons and inputs, including the mixer's, and 10px on cards and floating panels. Icon-only transport buttons are circles. Dashed 1px borders mark drop targets only.
 
 ## Components
 

@@ -8,9 +8,11 @@ does not drift.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -50,6 +52,11 @@ CUDA_UNAVAILABLE_MESSAGE = (
 
 # Cached after the first torch import — probing is expensive.
 _cached_probe: HostProbe | None = None
+_probe_lock = threading.Lock()
+# Separate from _probe_lock, which the probe holds for the whole torch import.
+_prewarm_lock = threading.Lock()
+logger = logging.getLogger(__name__)
+_prewarm_thread: threading.Thread | None = None
 _CPU_BRAND_UNSET = object()
 _cached_cpu_brand: str | object | None = _CPU_BRAND_UNSET
 
@@ -442,15 +449,40 @@ def resolve_safe_device(device: str, probe: HostProbe | None = None) -> str:
 def get_desktop_probe(*, force: bool = False) -> HostProbe:
     """Probe once per process; torch import is expensive."""
     global _cached_probe
-    if force or _cached_probe is None:
-        cuda, mps = probe_torch()
-        _cached_probe = HostProbe(
-            cuda=cuda,
-            mps=mps,
-            ram_gb=probe_ram_gb(),
-            cpu_brand=probe_cpu_brand(),
-        )
-    return _cached_probe
+    with _probe_lock:
+        if force or _cached_probe is None:
+            cuda, mps = probe_torch()
+            _cached_probe = HostProbe(
+                cuda=cuda,
+                mps=mps,
+                ram_gb=probe_ram_gb(),
+                cpu_brand=probe_cpu_brand(),
+            )
+        return _cached_probe
+
+
+def prewarm_desktop_probe(*, delay_sec: float = 2.0) -> threading.Thread:
+    """Run the torch probe once on a background thread after first paint.
+
+    The separation controls need it, and importing torch inline stalled the first
+    New tab by ~1.5 s. Later callers wait on the lock instead of probing again.
+    """
+    global _prewarm_thread
+    with _prewarm_lock:
+        if _prewarm_thread is None:
+
+            def _run() -> None:
+                if delay_sec > 0:
+                    threading.Event().wait(delay_sec)
+                try:
+                    get_desktop_probe()
+                except Exception:
+                    # Not fatal here: the UI's own call probes again and reports it.
+                    logger.warning("Background hardware probe failed", exc_info=True)
+
+            _prewarm_thread = threading.Thread(target=_run, name="desktop-probe-prewarm", daemon=True)
+            _prewarm_thread.start()
+        return _prewarm_thread
 
 
 def get_desktop_probe_without_torch() -> HostProbe:

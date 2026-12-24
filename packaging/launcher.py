@@ -58,9 +58,9 @@ DEV_RELOAD_ENV = "AUDIO_TOOLS_DEV"
 # Native open-panel filter when HTML accept MIME types fail to map (common on macOS).
 # The list lives in ui/opened_audio.py so Open With and this dialog stay the same.
 
-# Native window wash. Light matches the page wash in ui/theme_presets.py.
-_WINDOW_BG_DARK = "#192542"
-_WINDOW_BG_LIGHT = "#FFF6DC"
+# Native window wash matching ui/theme_presets.py Studio Dark and macOS Light.
+_WINDOW_BG_DARK = "#1C1C1E"
+_WINDOW_BG_LIGHT = "#F5F5F7"
 _THEME_CONFIG_NAME = "theme_config.json"
 
 
@@ -860,6 +860,7 @@ def _streamlit_server_argv(workdir: Path, port: int) -> list[str]:
         "--server.enableCORS=true",
         "--server.enableXsrfProtection=true",
         "--client.toolbarMode=minimal",
+        "--runner.postScriptGC=false",
     ]
 
 

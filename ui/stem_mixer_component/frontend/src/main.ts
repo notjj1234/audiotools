@@ -4,6 +4,10 @@ import {
   Theme,
 } from "streamlit-component-lib";
 import "./style.css";
+import { newAudioContext, preferStemRate, wavSampleRate } from "./audioRate";
+import { type DecodeCache, openDecodeCache, topWindowHost } from "./decodeCache";
+import { fetchAhead } from "./fetchAhead";
+import { createMiniPlayer } from "./miniPlayer";
 import {
   METRONOME_RATE_CHOICES,
   METRONOME_SOUND_LABELS,
@@ -72,7 +76,9 @@ import {
 } from "./analysis";
 
 let practiceSheetOpen: boolean | null = null;
-const chordSymbolEdits = new Map<number, string>();
+/** The user's own chord names, section names, lyrics and tab, by start time. */
+type PracticeEdits = Record<"chords" | "sections" | "lyrics" | "tab", Record<string, string>>;
+let practiceEdits: PracticeEdits = { chords: {}, sections: {}, lyrics: {}, tab: {} };
 let chordEditKey = "";
 let capoFret = 0;
 let chordFollowIndex = 0;
@@ -85,18 +91,50 @@ function adoptAnalysis(next: AnalysisData | null): AnalysisData | null {
   const key = (next?.chords ?? []).map((chord) => String(chord.start)).join(",");
   if (key !== chordEditKey) {
     chordEditKey = key;
-    chordSymbolEdits.clear();
     capoFret = 0;
     chordFollowIndex = 0;
     chordActiveChip = null;
   }
-  if (next?.chords) {
-    for (const [index, symbol] of chordSymbolEdits) {
-      const chord = next.chords[index];
-      if (chord) chord.symbol = symbol;
-    }
+  for (const chord of next?.chords ?? []) {
+    const symbol = practiceEdits.chords[editKey(chord.start)];
+    if (symbol) Object.assign(chord, { symbol, simple: "", medium: "" });
+  }
+  for (const section of next?.sections ?? []) {
+    section.label = practiceEdits.sections[editKey(section.start)] ?? section.label;
+  }
+  for (const line of next?.lyrics ?? []) {
+    const text = practiceEdits.lyrics[editKey(line.start)];
+    // The words carry the old text, and their times no longer fit the new one.
+    if (text) Object.assign(line, { text, words: undefined });
   }
   return next;
+}
+
+function adoptTab(next: TabData | null): TabData | null {
+  for (const measure of next?.measures ?? []) {
+    measure.text = practiceEdits.tab[editKey(measure.start)] ?? measure.text;
+  }
+  return next;
+}
+
+/** A start time still finds its chord after the song is analysed again; a list position would not. */
+function editKey(start: number): string {
+  return Number(start).toFixed(3);
+}
+
+function rememberEdit(group: keyof PracticeEdits, start: number, text: string): void {
+  practiceEdits[group][editKey(start)] = text;
+  reportState(true);
+}
+
+function parsePracticeEdits(raw: unknown): PracticeEdits {
+  const source = (raw && typeof raw === "object" ? raw : {}) as Partial<PracticeEdits>;
+  return {
+    chords: { ...source.chords },
+    sections: { ...source.sections },
+    lyrics: { ...source.lyrics },
+    tab: { ...source.tab },
+  };
 }
 
 const MIXER_MENUS: ReadonlyArray<readonly [string, string]> = [
@@ -256,6 +294,9 @@ function claimAudioSessionPlayback(): void {
 
 class StemMixerEngine {
   private ctx: AudioContext | null = null;
+  /** Stems' own rate; every context is created at it (see audioRate.ts). */
+  private decodeRate: number | null = null;
+  private decodeCache: DecodeCache | null = null;
   private buffers = new Map<string, AudioBuffer>();
   private gains = new Map<string, GainNode>();
   /** Per-stem pan (stem gain -> panner -> master). Absent where the browser has none. */
@@ -272,6 +313,7 @@ class StemMixerEngine {
   private practiceRate = PRACTICE_RATE_DEFAULT;
   private practiceSemitones = PRACTICE_KEY_DEFAULT;
   private listenCents = 0;
+  private shelfDb = { low: 0, high: 0 };
   private streamDest: MediaStreamAudioDestinationNode | null = null;
   private outputEl: HTMLAudioElement | null = null;
   private stemIds: string[] = [];
@@ -535,8 +577,13 @@ class StemMixerEngine {
     this.applyPracticeToGraph();
   }
 
+  getShelves(): { low: number; high: number } {
+    return this.shelfDb;
+  }
+
   /** Listen-only shelves. They do not change the saved mix. */
   setShelves(lowDb: number, highDb: number): void {
+    this.shelfDb = { low: lowDb, high: highDb };
     if (this.lowShelf) this.lowShelf.gain.value = lowDb;
     if (this.highShelf) this.highShelf.gain.value = highDb;
   }
@@ -566,10 +613,19 @@ class StemMixerEngine {
     return this.getEffectivePlaybackRate();
   }
 
+  setDecodeCache(cache: DecodeCache | null): void {
+    this.decodeCache = cache;
+  }
+
+  /** Rate for the next context this engine creates; an open context keeps its own. */
+  setDecodeRate(sampleRate: number | null): void {
+    if (sampleRate) this.decodeRate = sampleRate;
+  }
+
   /** Create a context for decode only. Never resume — pywebview blocks that without a click. */
   createContextForDecode(): AudioContext {
     if (!this.ctx || this.ctx.state === "closed") {
-      this.ctx = new AudioContext();
+      this.ctx = newAudioContext(this.decodeRate);
       this.teardownSoundTouch();
       this.masterGain = null;
       this.limiter = null;
@@ -616,11 +672,11 @@ class StemMixerEngine {
     this.lowShelf = this.ctx.createBiquadFilter();
     this.lowShelf.type = "lowshelf";
     this.lowShelf.frequency.value = 200;
-    this.lowShelf.gain.value = 0;
+    this.lowShelf.gain.value = this.shelfDb.low;
     this.highShelf = this.ctx.createBiquadFilter();
     this.highShelf.type = "highshelf";
     this.highShelf.frequency.value = 4000;
-    this.highShelf.gain.value = 0;
+    this.highShelf.gain.value = this.shelfDb.high;
     // Soft ceiling near −1 dBFS true-peak proxy (matches mixer.py TRUE_PEAK_CEILING).
     this.limiter.threshold.value = -1;
     this.limiter.knee.value = 0;
@@ -871,7 +927,7 @@ class StemMixerEngine {
         /* */
       }
     }
-    this.ctx = new AudioContext();
+    this.ctx = newAudioContext(this.decodeRate);
     this.ensureMasterBus();
     this.bindContextState();
     for (const id of this.stemIds) {
@@ -946,33 +1002,70 @@ class StemMixerEngine {
 
     // Decode without starting playback. Create context but don't resume until Play —
     // pywebview/WKWebView leaves output silent if resume() runs without a user gesture.
-    const ctx = this.createContextForDecode();
+    // The context waits for the first stem's header so it can match its sample rate.
+    let ctx: AudioContext | null = null;
     const errors: string[] = [];
     let loaded = 0;
     const total = stems.length;
     const deferred: StemInfo[] = [];
 
+    const files: StemInfo[] = [];
+    const reuse = (stem: StemInfo, buf: AudioBuffer, audio: AudioContext) => {
+      this.buffers.set(stem.id, buf);
+      this.duration = Math.max(this.duration, buf.duration);
+      this.addStemBus(audio, stem.id);
+    };
     for (const stem of stems) {
       if (liveBuffers?.[stem.id]) {
         deferred.push(stem);
         continue;
       }
-      onProgress(loaded, total, `Loading ${stem.label}…`);
-      try {
+      const hit = this.decodeCache?.get(stem.url);
+      if (!hit) {
+        files.push(stem);
+        continue;
+      }
+      if (!ctx) {
+        this.setDecodeRate(preferStemRate(navigator.userAgent) ? hit.sampleRate : null);
+        ctx = this.createContextForDecode();
+      }
+      reuse(stem, hit, ctx);
+      loaded += 1;
+    }
+    const fetched = fetchAhead(
+      files,
+      async (stem) => {
         const res = await fetch(stem.url);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const arr = await res.arrayBuffer();
-        const buf = await ctx.decodeAudioData(arr.slice(0));
-        this.buffers.set(stem.id, buf);
-        this.duration = Math.max(this.duration, buf.duration);
-        this.addStemBus(ctx, stem.id);
+        return res.arrayBuffer();
+      },
+      1
+    );
+    for await (const { item: stem, result } of fetched) {
+      onProgress(loaded, total, `Loading ${stem.label}…`);
+      try {
+        if (!result.ok) throw result.error;
+        const arr = result.value;
+        if (!ctx) {
+          this.setDecodeRate(preferStemRate(navigator.userAgent) ? wavSampleRate(arr) : null);
+          ctx = this.createContextForDecode();
+        }
+        const buf = this.decodeCache
+          ? await this.decodeCache.decode(stem.url, arr, ctx.sampleRate)
+          : await ctx.decodeAudioData(arr);
+        reuse(stem, buf, ctx);
       } catch (e) {
-        errors.push(`${stem.label}: ${e instanceof Error ? e.message : String(e)}`);
+        console.warn(`Could not load ${stem.label}`, e);
+        errors.push(stem.label);
       }
       loaded += 1;
       onProgress(loaded, total, `Loaded ${loaded}/${total}`);
     }
 
+    this.decodeCache?.trim(stems.map((s) => s.url));
+    ctx ??= this.createContextForDecode();
+    // The click track is synthesized (~35 ms); a separate task keeps both under a long task.
+    if (deferred.length) await new Promise((resolve) => setTimeout(resolve, 0));
     for (const stem of deferred) {
       onProgress(loaded, total, `Loading ${stem.label}…`);
       try {
@@ -982,7 +1075,8 @@ class StemMixerEngine {
         this.duration = Math.max(this.duration, buf.duration);
         this.addStemBus(ctx, stem.id);
       } catch (e) {
-        errors.push(`${stem.label}: ${e instanceof Error ? e.message : String(e)}`);
+        console.warn(`Could not load ${stem.label}`, e);
+        errors.push(stem.label);
       }
       loaded += 1;
       onProgress(loaded, total, `Loaded ${loaded}/${total}`);
@@ -1258,9 +1352,9 @@ type PracticePanelTab = "chords" | "sections" | "lyrics" | "tab";
 let practicePanelTab: PracticePanelTab = "chords";
 let lastPanelUpdateMs = 0;
 let countInBars = 0;
-/** Last parent-supplied loop/count-in, so a debounced save cannot undo local edits. */
-let lastPracticeLoopArg: string | null = null;
-let lastPracticeCountInArg: string | null = null;
+/** Whether this song's saved loop/count-in has been applied. Once, then they are the mixer's. */
+let loopRestored = false;
+let countInRestored = false;
 
 type PlaybackPresetId = "all" | "karaoke" | "acapella" | "drumsBass" | "custom";
 let activePreset: PlaybackPresetId = "all";
@@ -1383,8 +1477,8 @@ type VideoLayout = {
 };
 
 function videoSnap(value: unknown): VideoSnap {
-  if (value === "left" || value === "right" || value === "below") return value;
-  return "above";
+  if (value === "left" || value === "above" || value === "below") return value;
+  return "right";
 }
 
 function dockedVideoLayout(layout: VideoLayout): VideoLayout {
@@ -1399,7 +1493,7 @@ function dockedVideoLayout(layout: VideoLayout): VideoLayout {
 
 let videoLayout: VideoLayout = {
   placed: false,
-  snap: "above",
+  snap: "right",
   width: 0,
   x: 0,
   y: 0,
@@ -1837,6 +1931,15 @@ function seekStemsFromPicture(pictureSec: number): void {
   });
 }
 
+/** While a loop plays, the stems cannot follow the video out of it: they would
+ * snap back to the loop start on every frame and the song would stand still. */
+function loopExcludes(pictureSec: number): boolean {
+  const loop = engine.getLoopRegion();
+  if (!loop || !engine.isPlaying()) return false;
+  const t = mixerTimeForPicture(pictureSec, videoOffsetSec, engine.getDuration());
+  return t < loop.start || t >= loop.end;
+}
+
 function applyPictureSeek(picture: number, playing: boolean, fromSeekedEvent: boolean): void {
   if (!fromSeekedEvent && syncOrigin === "video") return;
   const mixerT = engine.currentTime();
@@ -1859,11 +1962,11 @@ function applyPictureSeek(picture: number, playing: boolean, fromSeekedEvent: bo
     deferredPictureSec = picture;
     return;
   }
-  if (decision === "seek-stems") {
+  if (decision === "seek-stems" && !loopExcludes(picture)) {
     seekStemsFromPicture(picture);
     return;
   }
-  if (decision === "pull-picture") {
+  if (decision === "pull-picture" || decision === "seek-stems") {
     deferredPictureSec = null;
     markPictureCommand();
     writePictureTo(pictureTimeForMixer(mixerT, videoOffsetSec), true);
@@ -1901,10 +2004,12 @@ function mountLocalVideo(): void {
   slot.replaceChildren();
   const video = document.createElement("video");
   video.className = "mixer-local-video";
-  video.controls = true;
+  video.controls = false;
+  video.disablePictureInPicture = true;
   video.muted = true;
   video.playsInline = true;
   video.preload = "metadata";
+  video.onclick = () => togglePlayPause();
   video.addEventListener("error", () => {
     if (localVideoEl !== video) return;
     abandonUnplayableLocalVideo();
@@ -1962,7 +2067,7 @@ function mountYoutubePlayer(): void {
         playerVars: {
           autoplay: 0,
           mute: 1,
-          controls: 1,
+          controls: 0,
           disablekb: 1,
           fs: 1,
           modestbranding: 1,
@@ -2230,6 +2335,7 @@ function statePayload(): string {
     playbackSemitones: practice.semitones,
     loop: engine.getLoopRegion(),
     countInBars: engine.getCountInBars(),
+    practiceEdits,
     metronomeOptions: metroConfig ? metroOptions : null,
     hideYoutubeVideo: hideYoutubeVideo,
     videoLayout,
@@ -2237,9 +2343,22 @@ function statePayload(): string {
   });
 }
 
+let frameHeightQueued = false;
+
+/** Whether the user can see it: the frame is as tall as the mixer, the app window is not. */
+function isOnScreen(el: HTMLElement): boolean {
+  const frame = window.frameElement;
+  if (!frame) return true;
+  const top = frame.getBoundingClientRect().top + el.getBoundingClientRect().top;
+  return top < window.parent.innerHeight - 80 && top + el.offsetHeight > 0;
+}
+
+/** Measuring forces a layout; once per frame is enough (rAF runs before paint). */
 function scheduleFrameHeight(): void {
-  Streamlit.setFrameHeight();
+  if (frameHeightQueued) return;
+  frameHeightQueued = true;
   window.requestAnimationFrame(() => {
+    frameHeightQueued = false;
     Streamlit.setFrameHeight();
   });
 }
@@ -2260,6 +2379,7 @@ function reportState(immediate = false): void {
       playbackSemitones: practice.semitones,
       loop: engine.getLoopRegion(),
       countInBars: engine.getCountInBars(),
+      practiceEdits,
     };
     if (metroConfig) {
       value.metronomeOptions = { ...metroOptions };
@@ -2282,11 +2402,36 @@ function reportState(immediate = false): void {
   reportTimer = window.setTimeout(publish, 400);
 }
 
+const miniPlayer = createMiniPlayer({
+  toggle: () => togglePlayPause(),
+  restart: () => {
+    wantPlaying = true;
+    setPlayPauseLabel(true);
+    void engine.restart().then(() => {
+      nudgeYoutubeToAudio();
+      if (engine.isPlaying()) clearSleepResumeHint();
+      saveTransport();
+    });
+  },
+  seek: (t) => {
+    syncOrigin = "audio";
+    void engine.seek(t).then(() => nudgeYoutubeToAudio());
+    updatePlayheads(t, engine.getDuration() || 1);
+  },
+  skip: skipBy,
+  formatTime,
+});
+
+function skipBy(delta: number): void {
+  const dur = engine.getDuration();
+  const next = Math.max(0, Math.min(dur > 0 ? dur : 0, engine.currentTime() + delta));
+  syncOrigin = "audio";
+  void engine.seek(next).then(() => nudgeYoutubeToAudio());
+  updatePlayheads(next, dur || 1);
+}
+
 function setPlayPauseLabel(playing: boolean): void {
-  const playBtn = document.getElementById("btn-playpause");
-  if (!playBtn) return;
-  playBtn.textContent = playing ? "Pause" : "Play";
-  playBtn.setAttribute("aria-pressed", playing ? "true" : "false");
+  miniPlayer?.setPlaying(playing);
 }
 
 function clearSleepResumeHint(): void {
@@ -2367,13 +2512,6 @@ function togglePlayPause(): void {
   applyTransport();
 }
 
-function stopPlayback(): void {
-  wantPlaying = false;
-  setPlayPauseLabel(false);
-  transportPending = "stop";
-  applyTransport();
-}
-
 /** Put one pan slider and its readout on `pan` (whole steps, -100..100). */
 function paintPan(el: HTMLInputElement, pan: number): void {
   el.value = String(pan);
@@ -2423,13 +2561,21 @@ function storedTempoKey(): string {
   const key = String(analysisData?.key || "").trim();
   const parts: string[] = [];
   if (Number.isFinite(bpm) && bpm > 0) {
-    parts.push(`${Math.abs(bpm - Math.round(bpm)) < 0.05 ? Math.round(bpm) : bpm.toFixed(1)} bpm`);
+    parts.push(`${Math.round(bpm)} bpm`);
   }
   if (key) parts.push(key);
   return parts.join(" · ");
 }
 
 let barRulerKey = "";
+/** Room one bar number needs before the next may start. */
+const BAR_LABEL_PX = 34;
+
+/** Redraw at the new width. */
+function refreshBarRuler(): void {
+  barRulerKey = "";
+  paintBarRuler(engine.getDuration());
+}
 
 function paintBarRuler(dur: number): void {
   const ruler = document.getElementById("bar-ruler");
@@ -2443,9 +2589,17 @@ function paintBarRuler(dur: number): void {
     ruler.replaceChildren();
     return;
   }
-  const step = downbeats.length > 32 ? 4 : 1;
   ruler.hidden = false;
   ruler.replaceChildren();
+  // Span the waveforms, not the whole row: Download sits to their right.
+  // Drop the old width first: it held the rows open, so after the window shrank
+  // the wave still measured the old size and every row stayed cut off.
+  ruler.style.width = "";
+  const wave = document.querySelector<HTMLElement>(".stem-row:not(.is-metro) .wave-seek");
+  ruler.style.width = wave?.offsetWidth ? `${wave.offsetWidth}px` : "";
+  const barPx = ruler.offsetWidth / downbeats.length;
+  let step = 1;
+  while (barPx > 0 && barPx * step < BAR_LABEL_PX) step *= 2;
   downbeats.forEach((beat, index) => {
     if (index % step !== 0) return;
     const mark = document.createElement("span");
@@ -2578,6 +2732,7 @@ function bindLayoutResizeObserver(): void {
   if (frame && typeof ResizeObserver !== "undefined") {
     layoutResizeObserver = new ResizeObserver(() => {
       onMixerFrameResized();
+      refreshBarRuler();
     });
     layoutResizeObserver.observe(frame);
   }
@@ -2749,6 +2904,9 @@ function postSidebarChord(t: number): void {
 
 function seekPractice(t: number): void {
   const target = Math.max(0, Number(t) || 0);
+  // Without this the video, still at the old time, pulled the song back.
+  syncOrigin = "audio";
+  updatePlayheads(target, engine.getDuration() || 1);
   void engine.seek(target).then(() => {
     nudgeYoutubeToAudio();
     updatePracticePanelAt(engine.currentTime(), true);
@@ -2762,7 +2920,7 @@ function updatePracticeHeader(): void {
   const key = analysisData?.key;
   const sections = analysisData?.sections?.length ?? 0;
   const parts: string[] = [];
-  if (bpm) parts.push(`${Math.round(Number(bpm))} BPM`);
+  if (bpm) parts.push(`${Math.round(Number(bpm))} bpm`);
   if (key) parts.push(String(key));
   if (sections) parts.push(`${sections} section${sections === 1 ? "" : "s"}`);
   summary.textContent = parts.join(" · ");
@@ -2902,7 +3060,7 @@ function renderPracticePanel(): void {
         "</div>" +
         "</div>" +
         `<div class="chord-strip" id="chord-strip">${chips}</div>` +
-        '<p class="practice-note">Demo — chord chart is a work in progress; roots can drift on dense mixes — verify by ear.</p>';
+        '<p class="practice-note">Chords are found automatically and can be wrong, most often in busy songs. Check by ear.</p>';
     }
   } else if (practicePanelTab === "sections") {
     body.innerHTML = sections.length
@@ -2949,21 +3107,23 @@ function renderPracticePanel(): void {
     body.innerHTML = measures.length
       ? `<div class="tab-measure-wrap"><div class="tab-measure-label" id="tab-measure-label">Measure</div>` +
         `<pre class="tab-measure" id="tab-measure-now"></pre>` +
-        measures
-          .map(
-            (measure, index) =>
-              `<label class="tab-edit-label">Edit ${index + 1}` +
-              `<input class="tab-edit" data-measure-index="${index}" value="${escapeHtml(measure.text)}" aria-label="Tab measure ${index + 1}" />` +
-              `</label>`
-          )
-          .join("") +
         `<div class="tab-measure-label">Next</div><pre class="tab-measure tab-measure-next" id="tab-measure-next"></pre>` +
         (bass
           ? `<div class="tab-measure-label">Bass</div><pre class="tab-measure">${escapeHtml(bass)}</pre>`
           : Array.isArray(bassPitches)
             ? `<p class="practice-empty">No bass tab in this run.</p>`
             : "") +
-        `</div>` +
+        // A textarea: one tab measure is six lines, and an input would join them up.
+        `<details class="tab-edits"><summary>Edit measures</summary>` +
+        measures
+          .map(
+            (measure, index) =>
+              `<label class="tab-edit-label">Measure ${index + 1}` +
+              `<textarea class="tab-edit" data-measure-index="${index}" rows="${measure.text.split("\n").length}" spellcheck="false">${escapeHtml(measure.text)}</textarea>` +
+              `</label>`
+          )
+          .join("") +
+        `</details></div>` +
         (tabData && (tabData as { pdfUrl?: string }).pdfUrl
           ? `<a class="tab-pdf-link" href="${escapeHtml(
               (tabData as { pdfUrl?: string }).pdfUrl!
@@ -2994,8 +3154,8 @@ function renderPracticePanel(): void {
       chord.symbol = next;
       chord.simple = "";
       chord.medium = "";
-      chordSymbolEdits.set(index, next);
       input.value = next;
+      rememberEdit("chords", chord.start, next);
       const diagramEl = document.getElementById("chord-now-diagram");
       if (diagramEl) delete diagramEl.dataset.symbol;
       updatePracticePanelAt(engine.currentTime(), true);
@@ -3038,26 +3198,37 @@ function renderPracticePanel(): void {
     });
   }
   body.querySelectorAll<HTMLInputElement>("input.section-label").forEach((input) => {
-    input.onkeydown = (event) => event.stopPropagation();
+    input.onkeydown = (event) => {
+      event.stopPropagation();
+      if (event.key === "Enter") input.blur();
+    };
     input.onchange = () => {
       const index = Number(input.dataset.sectionIndex);
       const section = analysisData?.sections?.[index];
       if (!section) return;
       section.label = replaceSectionLabel(section.label, input.value);
       input.value = section.label;
+      rememberEdit("sections", section.start, section.label);
     };
   });
   body.querySelectorAll<HTMLInputElement>("input.lyric-edit").forEach((input) => {
-    input.onkeydown = (event) => event.stopPropagation();
+    input.onkeydown = (event) => {
+      event.stopPropagation();
+      if (event.key === "Enter") input.blur();
+    };
     input.onchange = () => {
       const index = Number(input.dataset.lyricIndex);
       const line = analysisData?.lyrics?.[index];
       if (!line) return;
       line.text = replaceLyricLine(line.text, input.value);
+      line.words = undefined;
       input.value = line.text;
+      const shown = input.parentElement?.querySelector<HTMLElement>(".lyric-line");
+      if (shown) shown.textContent = line.text;
+      rememberEdit("lyrics", line.start, line.text);
     };
   });
-  body.querySelectorAll<HTMLInputElement>("input.tab-edit").forEach((input) => {
+  body.querySelectorAll<HTMLTextAreaElement>("textarea.tab-edit").forEach((input) => {
     input.onkeydown = (event) => event.stopPropagation();
     input.onchange = () => {
       const index = Number(input.dataset.measureIndex);
@@ -3070,6 +3241,7 @@ function renderPracticePanel(): void {
       }
       measure.text = next;
       input.value = next;
+      rememberEdit("tab", measure.start, next);
     };
   });
   body.querySelectorAll<HTMLElement>("[data-word-start]").forEach((el) => {
@@ -3142,6 +3314,15 @@ function clearLoop(): void {
 }
 
 function showLoopStatus(message?: string): void {
+  // A saved loop keeps seeks inside it, so say so next to the time.
+  const badge = document.getElementById("loop-readout") as HTMLButtonElement | null;
+  if (badge) {
+    const on = engine.getLoopRegion();
+    badge.hidden = !on;
+    badge.textContent = on ? `Loop ${formatTime(on.start)}–${formatTime(on.end)} ✕` : "";
+    badge.title = "Turn the loop off";
+    badge.onclick = () => clearLoop();
+  }
   const el = document.getElementById("loop-status");
   if (!el) return;
   const region = engine.getLoopRegion();
@@ -3213,7 +3394,12 @@ function updatePracticePanelAt(t: number, force = false): void {
   }
 
   if (practicePanelTab === "chords") {
-    const chord = chordAt(analysisData?.chords, chartTimeSeconds(t, engine.chartLatencyMs()));
+    const chartTime = chartTimeSeconds(t, engine.chartLatencyMs());
+    const first = analysisData?.chords?.[0];
+    // Before the first chord, show the one coming up, as the strip and sidebar do.
+    const chord =
+      chordAt(analysisData?.chords, chartTime) ??
+      (first && chartTime < first.start ? first : null);
     const symbol = chord ? formatChordSymbol(displaySymbol(chord)) : "—";
     const symbolEl = document.getElementById("chord-now-symbol");
     const diagramEl = document.getElementById("chord-now-diagram");
@@ -3316,12 +3502,13 @@ function applyPracticeArgs(args: {
   initialLoop?: { start?: number; end?: number } | null;
   countInBars?: number;
 }): void {
-  const nextAnalysis = parseAnalysisArg(args.analysis);
-  const nextTab = parseTabArg(args.tab);
+  // Edits first: comparing unedited data saw a change on every run after an edit.
+  const nextAnalysis = adoptAnalysis(parseAnalysisArg(args.analysis));
+  const nextTab = adoptTab(parseTabArg(args.tab));
   const dataChanged =
     JSON.stringify(nextAnalysis) !== JSON.stringify(analysisData) ||
     JSON.stringify(nextTab) !== JSON.stringify(tabData);
-  analysisData = adoptAnalysis(nextAnalysis);
+  analysisData = nextAnalysis;
   tabData = nextTab;
   if (nextAnalysis) {
     engine.setCountInGrid(
@@ -3330,13 +3517,10 @@ function applyPracticeArgs(args: {
       metroOptions
     );
   }
-  // Apply restored practice args only when the parent's value changed. A
-  // debounced project save can still carry the previous value on the rerun
-  // that follows a local edit; reapplying it would silently undo the edit.
-  const countInArg = Number(args.countInBars);
-  const countInKey = JSON.stringify(Number.isFinite(countInArg) ? countInArg : null);
-  if (countInKey !== lastPracticeCountInArg) {
-    lastPracticeCountInArg = countInKey;
+  // Apply saved practice args once per song. Every later rerun carries the value
+  // from before the edit that caused it; a loop could not be turned off.
+  if (!countInRestored) {
+    countInRestored = true;
     const initialCountIn = Number(args.countInBars);
     if (Number.isFinite(initialCountIn)) {
       countInBars = Math.max(0, Math.min(2, Math.round(initialCountIn)));
@@ -3345,9 +3529,8 @@ function applyPracticeArgs(args: {
     syncCountInControl();
   }
   const loop = args.initialLoop;
-  const loopKey = JSON.stringify(loop ?? null);
-  if (loopKey !== lastPracticeLoopArg && engine.getDuration() > 0) {
-    lastPracticeLoopArg = loopKey;
+  if (!loopRestored && engine.getDuration() > 0) {
+    loopRestored = true;
     if (loop && Number.isFinite(Number(loop.start)) && Number.isFinite(Number(loop.end))) {
       const region = clampLoop(Number(loop.start), Number(loop.end), engine.getDuration());
       if (region) engine.setLoopRegion(region.start, region.end);
@@ -3402,7 +3585,7 @@ function renderUI(theme?: Theme): void {
   const primary = theme?.primaryColor ?? "#ff4b4b";
 
   root.innerHTML = `
-    <div class="mixer" data-ui="v2" tabindex="-1" style="--text:${textColor};--bg:${bg};--secondary:${secondary};--primary:${primary};--waveform-fill:${primary}">
+    <div class="mixer" data-ui="v2" tabindex="-1" style="--text:${textColor};--bg:${bg};--secondary:${secondary};--primary:${primary};--waveform-fill:var(--color-waveform-fill, ${primary})">
       <button type="button" id="mixer-menu-backdrop" aria-label="Close menu" hidden></button>
       <header class="mixer-header">
         <div class="track-title" id="track-title"></div>
@@ -3413,30 +3596,11 @@ function renderUI(theme?: Theme): void {
       </header>
       <div class="mixer-transport">
         <div class="song-progress" id="song-progress" aria-hidden="true"></div>
-        <div class="mixer-transport-center">
-          <div class="mixer-transport-controls">
-            <div class="mixer-transport-before-play">
-              <button type="button" class="ghost" id="btn-stop">Stop</button>
-            </div>
-            <button type="button" class="primary live-play" id="btn-playpause" aria-pressed="false">Play</button>
-            <div class="mixer-transport-after-play">
-              <button type="button" class="ghost" id="btn-restart">Restart</button>
-            </div>
-          </div>
-          <div class="mixer-readout">
-            <span class="mixer-time" id="time" aria-label="Playback time">
-              <span id="time-current">0:00</span>
-              <span class="mixer-time-sep" aria-hidden="true">/</span>
-              <span id="time-duration">0:00</span>
-            </span>
-            <span class="mixer-bars" id="time-bars" hidden></span>
-            <span class="mixer-tempo" id="tempo-readout" hidden></span>
-          </div>
+        <div class="mixer-readout">
+          <span class="mixer-bars" id="time-bars" hidden></span>
+          <span class="mixer-tempo" id="tempo-readout" hidden></span>
+          <button type="button" class="loop-readout" id="loop-readout" hidden></button>
         </div>
-        <label class="mixer-seek">
-          <span class="visually-hidden">Seek</span>
-          <input type="range" id="seek" class="slider-seek" min="0" max="1000" value="0" step="1" disabled />
-        </label>
         <div class="mixer-menu-anchor">
           <button type="button" class="ghost" id="btn-practice-sheet" aria-expanded="true" aria-controls="practice-panel">Practice</button>
           <button type="button" class="ghost" id="btn-mix" aria-expanded="false" aria-controls="mix-menu">Mix</button>
@@ -3445,7 +3609,7 @@ function renderUI(theme?: Theme): void {
             <div class="mixer-presets" role="group" aria-label="Mix presets">
               <button type="button" class="preset-chip" data-preset="all">All</button>
               <button type="button" class="preset-chip" data-preset="karaoke">Karaoke</button>
-              <button type="button" class="preset-chip" data-preset="acapella">Acapella</button>
+              <button type="button" class="preset-chip" data-preset="acapella">A cappella</button>
               <button type="button" class="preset-chip" data-preset="drumsBass">Drums + Bass</button>
             </div>
             <button type="button" class="ghost" id="btn-muteall">Mute all</button>
@@ -3462,22 +3626,24 @@ function renderUI(theme?: Theme): void {
               <button type="button" class="ghost practice-nudge" id="btn-speed-up" aria-label="Faster">+</button>
             </div>
             <div class="practice-row">
-              <span class="practice-label" id="practice-key-label">Key 0</span>
+              <span class="practice-label" id="practice-key-label" title="Up or down in half steps">Key: original</span>
               <button type="button" class="ghost practice-nudge" id="btn-key-down" aria-label="Lower key">−</button>
               <input type="range" id="practice-key" class="slider-key" min="-6" max="6" step="1" value="0" />
               <button type="button" class="ghost practice-nudge" id="btn-key-up" aria-label="Raise key">+</button>
             </div>
             <button type="button" class="ghost practice-reset" id="btn-practice-reset">Reset</button>
             <button type="button" class="ghost" id="btn-listen-432" aria-pressed="false">Listen at 432 Hz</button>
-            <label class="practice-label">Low shelf
-              <input type="range" id="tone-low" min="-12" max="12" step="1" value="0" />
+            <label class="practice-row tone-row">
+              <span class="practice-label" id="tone-low-label">Low end 0 dB</span>
+              <input type="range" id="tone-low" class="slider-key" min="-12" max="12" step="1" value="0" />
             </label>
-            <label class="practice-label">High shelf
-              <input type="range" id="tone-high" min="-12" max="12" step="1" value="0" />
+            <label class="practice-row tone-row">
+              <span class="practice-label" id="tone-high-label">High end 0 dB</span>
+              <input type="range" id="tone-high" class="slider-key" min="-12" max="12" step="1" value="0" />
             </label>
             <p class="practice-export-note">
-              Save current mix includes Speed, Key, pan, mute/solo, and master.
-              Save all tracks stays original speed/key.
+              Save current mix keeps Speed and Key. Save all tracks keeps the original.
+              432 Hz, Low end and High end only change what you hear.
             </p>
             <p class="practice-status" id="practice-status" hidden></p>
           </div>
@@ -3494,21 +3660,23 @@ function renderUI(theme?: Theme): void {
             </div>
             <span class="video-toolbar-divider" aria-hidden="true"></span>
             <div class="video-toolbar-group" role="group" aria-label="Video position">
-              <button type="button" class="video-toolbar-btn video-snap-btn" data-snap="above" aria-pressed="true">Top</button>
+              <button type="button" class="video-toolbar-btn video-snap-btn" data-snap="above" aria-pressed="false">Top</button>
               <button type="button" class="video-toolbar-btn video-snap-btn" data-snap="below" aria-pressed="false">Bottom</button>
               <button type="button" class="video-toolbar-btn video-snap-btn" data-snap="left" aria-pressed="false">Left</button>
-              <button type="button" class="video-toolbar-btn video-snap-btn" data-snap="right" aria-pressed="false">Right</button>
+              <button type="button" class="video-toolbar-btn video-snap-btn" data-snap="right" aria-pressed="true">Right</button>
             </div>
           </div>
-          <div class="mixer-video" id="yt-player-slot"></div>
-          <div class="mixer-video-resize" id="btn-resize-video" role="separator" aria-label="Resize video"></div>
+          <div class="mixer-video-box">
+            <div class="mixer-video" id="yt-player-slot"></div>
+            <div class="mixer-video-resize" id="btn-resize-video" role="separator" aria-label="Resize video"></div>
+          </div>
         </div>
         <label class="master-vol">
           <span class="master-vol-label">Master</span>
           <span class="visually-hidden">Master volume in decibels</span>
           <input type="range" id="master-vol" class="vol-slider slider-master"
             min="${DB_MIN}" max="${DB_MAX}" step="0.5" value="${state.masterVolumeDb}" />
-          <span id="master-vol-val" class="stem-db">${state.masterVolumeDb.toFixed(1)}</span>
+          <span id="master-vol-val" class="stem-db" title="Volume in dB. 0.0 is the original level.">${state.masterVolumeDb.toFixed(1)}</span>
         </label>
         <div class="mixer-stems-wrap">
           <div class="bar-ruler" id="bar-ruler" hidden></div>
@@ -3576,14 +3744,14 @@ function renderUI(theme?: Theme): void {
         : wave || download
           ? `<div class="stem-preview">${wave}${download}</div>`
           : "";
-      // Metronome: keep a short title tooltip only — no body hint clutter.
+      // Keep stem hints concise on one ellipsized line with full text on hover.
       const meterGain = effectiveGains(stemInfos.map((s) => s.id), state)[stem.id] ?? 0;
       const meterShown = stemMeterLevel(stem.peaks, meterGain, null);
       const nameTitle =
         stem.hint && !liveMetro ? ` title="${escapeHtml(stem.hint)}"` : "";
       const hint =
         stem.hint && !liveMetro
-          ? `<span class="stem-hint">${escapeHtml(stem.hint)}</span>`
+          ? `<span class="stem-hint" title="${escapeHtml(stem.hint)}">${escapeHtml(stem.hint)}</span>`
           : "";
       return `
         <div class="stem-row${liveMetro ? " is-metro" : ""}" data-id="${escapeHtml(stem.id)}">
@@ -3598,15 +3766,15 @@ function renderUI(theme?: Theme): void {
             <span class="visually-hidden">${escapeHtml(stem.label)} volume in decibels</span>
             <input type="range" class="vol-slider" data-id="${escapeHtml(stem.id)}"
               min="${DB_MIN}" max="${DB_MAX}" step="0.5" value="${db}" />
-            <span class="vol-val stem-db">${db.toFixed(1)}</span>
+            <span class="vol-val stem-db" title="Volume in dB. 0.0 is the original level.">${db.toFixed(1)}</span>
           </label>
           <button type="button" class="toggle mute${muted ? " active" : ""}" data-id="${escapeHtml(stem.id)}"
             aria-label="${muted ? "Unmute" : "Mute"} ${escapeHtml(stem.label)}"
-            aria-pressed="${muted ? "true" : "false"}">M</button>
+            aria-pressed="${muted ? "true" : "false"}" title="${muteTitle(muted)}">M</button>
           <button type="button" class="toggle solo${soloed ? " active" : ""}" data-id="${escapeHtml(stem.id)}"
             aria-label="${soloed ? "Unsolo" : "Solo"} ${escapeHtml(stem.label)}"
-            aria-pressed="${soloed ? "true" : "false"}">S</button>
-          <label class="stem-pan" title="Pan: drag, use arrow keys, or double-click to center">
+            aria-pressed="${soloed ? "true" : "false"}" title="${soloTitle(soloed)}">S</button>
+          <label class="stem-pan" title="Pan: C is center; L and R lean left or right. Double-click to center.">
             <span class="pan-name" aria-hidden="true">Pan</span>
             <span class="visually-hidden">${escapeHtml(stem.label)} pan, left to right</span>
             <input type="range" class="pan-slider" data-id="${escapeHtml(stem.id)}"
@@ -3627,24 +3795,6 @@ function renderUI(theme?: Theme): void {
   paintStemMeters(engine.currentTime(), engine.getDuration(), engine.isPlaying());
   bindGroupToggles(stemsEl);
   updateGroupSummaries();
-
-  document.getElementById("btn-playpause")!.onpointerdown = (event) => {
-    event.preventDefault();
-    togglePlayPause();
-  };
-  document.getElementById("btn-stop")!.onpointerdown = (event) => {
-    event.preventDefault();
-    stopPlayback();
-  };
-  document.getElementById("btn-restart")!.onclick = () => {
-    wantPlaying = true;
-    setPlayPauseLabel(true);
-    void engine.restart().then(() => {
-      nudgeYoutubeToAudio();
-      if (engine.isPlaying()) clearSleepResumeHint();
-      saveTransport();
-    });
-  };
 
   document.getElementById("btn-muteall")!.onclick = () => {
     // If every stem is already muted, Unmute All; otherwise Mute All.
@@ -3757,17 +3907,6 @@ function renderUI(theme?: Theme): void {
   updateYoutubeChrome();
   applyStemWaveHeight();
 
-  const seek = document.getElementById("seek") as HTMLInputElement;
-  syncRangeFill(seek);
-  seek.oninput = () => {
-    syncRangeFill(seek);
-    const dur = engine.getDuration() || 1;
-    const t = (Number(seek.value) / 1000) * dur;
-    syncOrigin = "audio";
-    void engine.seek(t).then(() => nudgeYoutubeToAudio());
-    updatePlayheads(t, dur);
-  };
-
   stemsEl.querySelectorAll<HTMLElement>(".wave-seek").forEach((el) => {
     el.onpointerdown = (event) => {
       if (event.button !== 0) return;
@@ -3871,21 +4010,9 @@ function renderUI(theme?: Theme): void {
   bindMetronomeOptionControls();
 
   engine.setTimeCallback((t, dur, playing) => {
-    const currentEl = document.getElementById("time-current");
-    const durationEl = document.getElementById("time-duration");
-    const seekEl = document.getElementById("seek") as HTMLInputElement | null;
-    if (currentEl) currentEl.textContent = formatTime(t);
-    if (durationEl) durationEl.textContent = formatTime(dur);
-    if (seekEl) {
-      seekEl.disabled = dur <= 0;
-      seekEl.setAttribute("aria-valuetext", formatTime(t));
-      if (document.activeElement !== seekEl) {
-        seekEl.value = String(dur > 0 ? Math.round((t / dur) * 1000) : 0);
-      }
-      syncRangeFill(seekEl);
-    }
     updatePlayheads(t, dur);
     paintStemMeters(t, dur, playing);
+    miniPlayer?.setTime(t, dur);
     postSidebarChord(t);
     const barsEl = document.getElementById("time-bars");
     if (barsEl) {
@@ -3925,6 +4052,9 @@ function renderUI(theme?: Theme): void {
   });
 
   updateTrackTitleDisplay();
+  miniPlayer?.setPlaying(wantPlaying);
+  miniPlayer?.setTime(engine.currentTime(), engine.getDuration());
+  miniPlayer?.show();
   applyVideoLayout();
   bindPracticePanel();
   renderPracticePanel();
@@ -3934,13 +4064,17 @@ function renderUI(theme?: Theme): void {
 }
 
 function updateTrackTitleDisplay(): void {
+  miniPlayer?.setTitle(trackTitle.trim());
   const el = document.getElementById("track-title");
   if (!el) return;
   if (trackTitle.trim()) {
     el.textContent = trackTitle.trim();
+    // One line with an ellipsis, so the full name is on hover.
+    el.title = trackTitle.trim();
     el.style.display = "block";
   } else {
     el.textContent = "";
+    el.removeAttribute("title");
     el.style.display = "none";
   }
 }
@@ -4040,6 +4174,9 @@ function bindPracticeControls(): void {
   document.getElementById("btn-key-up")!.onclick = () =>
     applyKey(Number(key.value) + 1);
   document.getElementById("btn-practice-reset")!.onclick = () => {
+    engine.setShelves(0, 0);
+    showTone();
+    if (listenA432) document.getElementById("btn-listen-432")?.click();
     void engine.resetPractice().then((r) => {
       if (!r.ok && r.message) showPracticeStatus(r.message);
       else showPracticeStatus(null);
@@ -4058,11 +4195,28 @@ function bindPracticeControls(): void {
   }
   const toneLow = document.getElementById("tone-low") as HTMLInputElement | null;
   const toneHigh = document.getElementById("tone-high") as HTMLInputElement | null;
+  const showTone = () => {
+    const shelves = engine.getShelves();
+    const rows = [
+      [toneLow, "tone-low-label", "Low end", shelves.low],
+      [toneHigh, "tone-high-label", "High end", shelves.high],
+    ] as const;
+    for (const [input, labelId, name, db] of rows) {
+      if (input) {
+        input.value = String(db);
+        syncRangeFill(input);
+      }
+      const label = document.getElementById(labelId);
+      if (label) label.textContent = `${name} ${db > 0 ? "+" : ""}${db} dB`;
+    }
+  };
   const applyTone = () => {
     engine.setShelves(Number(toneLow?.value ?? 0), Number(toneHigh?.value ?? 0));
+    showTone();
   };
   if (toneLow) toneLow.oninput = applyTone;
   if (toneHigh) toneHigh.oninput = applyTone;
+  showTone();
   const speedKeyBtn = document.getElementById("btn-speed-key");
   const speedPopover = document.getElementById("practice-speed-popover");
   const mixBtn = document.getElementById("btn-mix");
@@ -4098,10 +4252,19 @@ function bindPracticeControls(): void {
     sheet.hidden = !practiceSheetOpen;
     sheetBtn.setAttribute("aria-expanded", practiceSheetOpen ? "true" : "false");
     sheetBtn.onclick = () => {
-      const opening = sheet.hidden;
+      // The panel sits below every track. Closing it while it is off screen
+      // looked like the button did nothing, so go to it instead.
+      const opening = sheet.hidden || !isOnScreen(sheet);
       sheet.hidden = !opening;
       practiceSheetOpen = opening;
       sheetBtn.setAttribute("aria-expanded", opening ? "true" : "false");
+      scheduleFrameHeight();
+      if (!opening) return;
+      const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      // After the frame has grown to fit the panel.
+      window.setTimeout(() => {
+        sheet.scrollIntoView({ behavior: still ? "auto" : "smooth", block: "center" });
+      }, 60);
     };
   }
   document.removeEventListener("keydown", onSpeedPopoverEscape);
@@ -4274,12 +4437,14 @@ function updateStemChrome(): void {
       muteBtn.classList.toggle("active", muted);
       muteBtn.setAttribute("aria-pressed", muted ? "true" : "false");
       muteBtn.setAttribute("aria-label", `${muted ? "Unmute" : "Mute"} ${label}`);
+      muteBtn.title = muteTitle(muted);
     }
     const soloBtn = row.querySelector<HTMLButtonElement>("button.toggle.solo");
     if (soloBtn) {
       soloBtn.classList.toggle("active", soloed);
       soloBtn.setAttribute("aria-pressed", soloed ? "true" : "false");
       soloBtn.setAttribute("aria-label", `${soloed ? "Unsolo" : "Solo"} ${label}`);
+      soloBtn.title = soloTitle(soloed);
     }
 
     const nameEl = row.querySelector(".stem-name");
@@ -4468,6 +4633,12 @@ function setLoadProgress(loaded: number, total: number, message: string): void {
   bar.style.width = `${Math.round(ratio * 100)}%`;
 }
 
+// The click track is not one of the parts the user asked for, so it is not counted.
+function readyLabel(stems: { id: string }[]): string {
+  const n = stems.filter((stem) => stem.id !== "metronome").length;
+  return `${n} track${n === 1 ? "" : "s"} ready`;
+}
+
 function finishLoadProgress(message: string): void {
   const el = document.getElementById("status");
   if (el) el.textContent = message;
@@ -4497,16 +4668,35 @@ function applyDecodedPeaks(): void {
       );
       continue;
     }
+    // Server peaks are already on screen; a full-buffer rescan froze the UI ~0.6 s
+    // after load and redrew the wave in a slightly different shape.
+    if (stem.peaks?.length) continue;
     const buf = engine.getBuffer(stem.id);
     if (!buf) continue;
     stem.peaks = peaksFromBuffer(buf);
   }
 }
 
+// Hover text for the bare letters and numbers in each row; new users could not
+// tell what M, S or 0.5x meant.
+function muteTitle(muted: boolean): string {
+  return muted ? "Muted. Click to hear this track" : "Mute: silence this track";
+}
+
+function soloTitle(soloed: boolean): string {
+  return soloed ? "Soloed. Click to stop soloing it" : "Solo: hear only this track";
+}
+
+function metroRateTitle(rate: number): string {
+  if (rate < 1) return "A click every other beat";
+  if (rate > 1) return "Two clicks per beat";
+  return "A click on every beat";
+}
+
 function metronomeToolbarHtml(): string {
   const rateBtns = METRONOME_RATE_CHOICES.map((r) => {
     const active = Math.abs(metroOptions.rate - r) < 1e-9;
-    return `<button type="button" class="metro-rate-btn${active ? " active" : ""}" data-rate="${r}" aria-pressed="${active ? "true" : "false"}">${r}x</button>`;
+    return `<button type="button" class="metro-rate-btn${active ? " active" : ""}" data-rate="${r}" aria-pressed="${active ? "true" : "false"}" title="${metroRateTitle(r)}">${r}x</button>`;
   }).join("");
   const soundIds = Object.keys(METRONOME_SOUND_LABELS) as MetronomeSoundId[];
   const soundOpts = soundIds
@@ -4525,10 +4715,10 @@ function metronomeToolbarHtml(): string {
         <button type="button" class="metro-follow-btn${metroOptions.follow === "steady" ? " active" : ""}" data-follow="steady" aria-pressed="${metroOptions.follow === "steady" ? "true" : "false"}" title="Even clicks at one tempo">Steady</button>
       </div>
       <button type="button" class="metro-chip${metroOptions.accent ? " active" : ""}" id="metro-accent"
-        aria-pressed="${metroOptions.accent ? "true" : "false"}">Accent</button>
+        title="Louder click on the first beat of each bar" aria-pressed="${metroOptions.accent ? "true" : "false"}">Accent</button>
       <label class="metro-sound-wrap">
         <span class="visually-hidden">Click sound</span>
-        <select id="metro-sound" aria-label="Click sound">${soundOpts}</select>
+        <select id="metro-sound" aria-label="Click sound" title="Click sound">${soundOpts}</select>
       </label>
     </div>`;
 }
@@ -4616,10 +4806,22 @@ function bindMetronomeOptionControls(): void {
 }
 
 /** Peak i of n maps to the same 0–100% axis as the playhead (slot = width / n). */
+const WAVE_CONTRAST = 1.6;
+
 function waveformBarLayout(n: number, width: number): { slot: number; barW: number } {
   const slot = width / Math.max(1, n);
-  const barW = slot * 0.85;
+  const barW = slot * 0.7;
   return { slot, barW };
+}
+
+/** Half as many bars: 512 were about a pixel each and blurred into a block. */
+function averagePairs(peaks: number[]): number[] {
+  if (peaks.length < 256) return peaks;
+  const out: number[] = [];
+  for (let i = 0; i < peaks.length; i += 2) {
+    out.push((peaks[i] + (peaks[i + 1] ?? peaks[i])) / 2);
+  }
+  return out;
 }
 
 function waveformSeekHtml(
@@ -4631,17 +4833,19 @@ function waveformSeekHtml(
   const width = 400;
   const height = opts?.variant === "metro" ? 44 : 52;
   const mid = height / 2;
-  const n = peaks.length;
-  const norm = waveformNorm(peaks);
+  const metro = opts?.variant === "metro";
+  const heights = metro ? peaks : averagePairs(peaks);
+  const n = heights.length;
+  const norm = waveformNorm(heights);
   const { slot, barW } = waveformBarLayout(n, width);
   const bars: string[] = [
     `<line class="wave-baseline" x1="0" y1="${mid}" x2="${width}" y2="${mid}" />`,
   ];
-  const metro = opts?.variant === "metro";
   for (let i = 0; i < n; i++) {
-    const peak = peaks[i] ?? 0;
+    const peak = heights[i] ?? 0;
     if (peak <= 0) continue;
-    const amp = Math.sqrt(Math.min(1, peak / norm)) * (mid - 2);
+    // Above 1, so loud and quiet parts look different. Below 1 fills in a solid block.
+    const amp = Math.pow(Math.min(1, peak / norm), WAVE_CONTRAST) * (mid - 2);
     const h = Math.max(metro ? 4 : 3, amp * 2 * (metro ? 0.85 : 1));
     const x = i * slot + (slot - (metro ? Math.min(barW, 1.6) : barW)) / 2;
     const y = mid - h / 2;
@@ -4770,11 +4974,13 @@ async function onRender(event: Event): Promise<void> {
     analysis?: unknown;
     tab?: unknown;
     initialLoop?: { start?: number; end?: number } | null;
+    practiceEdits?: unknown;
     countInBars?: number;
     initialRate?: number;
     initialSemitones?: number;
     stemTrims?: Record<string, { start?: number; end?: number }> | null;
     seekSec?: number | null;
+    decodeCacheMb?: number;
     themeVars?: unknown;
   };
 
@@ -4814,8 +5020,8 @@ async function onRender(event: Event): Promise<void> {
     /* ignore */
   }
   lastStemKey = key;
-  lastPracticeLoopArg = null;
-  lastPracticeCountInArg = null;
+  loopRestored = false;
+  countInRestored = false;
   collapsedGroups.clear();
   wantPlaying = false;
   transportBusy = false;
@@ -4852,8 +5058,9 @@ async function onRender(event: Event): Promise<void> {
   localVideoUrl = "";
   localVideoFailedUrl = "";
   hideYoutubeVideo = true;
+  practiceEdits = parsePracticeEdits(args.practiceEdits);
   analysisData = adoptAnalysis(parseAnalysisArg(args.analysis));
-  tabData = parseTabArg(args.tab);
+  tabData = adoptTab(parseTabArg(args.tab));
   engine.setStemTrims(args.stemTrims);
   if (typeof args.seekSec === "number" && Number.isFinite(args.seekSec) && args.seekSec >= 0) {
     void engine.seek(args.seekSec);
@@ -4866,6 +5073,7 @@ async function onRender(event: Event): Promise<void> {
     Number(args.videoOffsetSec) || 0
   );
   setLoadProgress(0, stems.length, "Loading stems…");
+  engine.setDecodeCache(openDecodeCache(topWindowHost(), Number(args.decodeCacheMb) || 0));
   const liveBuffers: Record<string, (ctx: AudioContext, durationSec: number) => AudioBuffer> =
     {};
   if (metroConfig) {
@@ -4896,8 +5104,8 @@ async function onRender(event: Event): Promise<void> {
   lastPublished = statePayload();
   finishLoadProgress(
     errors.length
-      ? `Loaded with errors: ${errors.join("; ")}`
-      : `Loaded ${stems.length} stem(s). Adjust levels while playing — playback will not restart.`
+      ? `Could not load ${errors.join(", ")}.${errors.length < stems.length ? " The other tracks still play." : ""}`
+      : readyLabel(stems)
   );
   applyStateGains();
   restoreTransport();
@@ -4908,6 +5116,11 @@ async function onRender(event: Event): Promise<void> {
 }
 
 Streamlit.events.addEventListener(Streamlit.RENDER_EVENT, onRender);
+try {
+  window.frameElement?.removeAttribute("title");
+} catch {
+  /* cross-origin host */
+}
 Streamlit.setComponentReady();
 scheduleFrameHeight();
 

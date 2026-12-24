@@ -86,3 +86,24 @@ def test_job_aborted_reexported_from_isolate():
     from audio_to_tab.isolate import JobAborted as IsolateJobAborted
 
     assert IsolateJobAborted is JobAborted
+
+
+def test_run_process_streams_stderr_progress_lines_live():
+    seen: list[str] = []
+    script = (
+        "import sys; "
+        "sys.stderr.write('[ATT_PROGRESS] done=1 total=4\\r'); sys.stderr.flush(); "
+        "sys.stderr.write('[ATT_PROGRESS] done=4 total=4\\n'); sys.stderr.flush(); "
+        "sys.stdout.write('ok\\n'); sys.stdout.flush()"
+    )
+    result = run_process(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        on_stderr_line=seen.append,
+    )
+    assert result.returncode == 0
+    assert result.stdout.strip() == "ok"
+    assert "[ATT_PROGRESS] done=1 total=4" in seen
+    assert "[ATT_PROGRESS] done=4 total=4" in seen
+    assert "[ATT_PROGRESS] done=4 total=4" in (result.stderr or "")

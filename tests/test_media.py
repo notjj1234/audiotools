@@ -171,3 +171,79 @@ def test_ensure_region_preview_wav_trim_uses_ss_before_input(tmp_path: Path):
     assert ss_idx < i_idx < t_idx
     assert cmd[ss_idx + 1] == "10.0"
     assert cmd[t_idx + 1] == "30.0"
+
+
+class _FakeMediaMgr:
+    def __init__(self) -> None:
+        self.added: list[tuple[object, str]] = []
+
+    def add(self, path_or_data, mimetype, coordinates, file_name=None):
+        self.added.append((path_or_data, coordinates))
+        return f"/media/{coordinates}"
+
+
+def _fake_runtime(monkeypatch) -> _FakeMediaMgr:
+    mgr = _FakeMediaMgr()
+    runtime = MagicMock()
+    runtime.media_file_mgr = mgr
+    monkeypatch.setattr("streamlit.runtime.get_instance", lambda: runtime)
+    return mgr
+
+
+def test_mixer_media_reads_each_stem_once_for_both_url_sets(tmp_path: Path, monkeypatch):
+    """Streamlit copies the whole file on each add(); every full rerun registered each
+    43 MB stem twice (~0.11 s per rerun for a song)."""
+    from ui import media
+
+    mgr = _fake_runtime(monkeypatch)
+    vocals = tmp_path / "vocals.wav"
+    vocals.write_bytes(b"v" * 4096)
+    reads: list[str] = []
+    real = media._read_file
+
+    def counting(path: str) -> bytes:
+        reads.append(path)
+        return real(path)
+
+    monkeypatch.setattr(media, "_read_file", counting)
+    playback, downloads = register_mixer_media({"vocals": vocals}, keep_bytes=False)
+    assert set(playback) == set(downloads) == {"vocals"}
+    assert len(reads) == 1
+    first, second = (data for data, _ in mgr.added)
+    assert isinstance(first, bytes) and first is second
+    # Not kept: the next run reads again and nothing stays behind.
+    register_mixer_media({"vocals": vocals}, keep_bytes=False)
+    assert len(reads) == 2
+    assert media._held_bytes == {}
+
+
+def test_mixer_media_keeps_only_the_latest_stems_between_runs(tmp_path: Path, monkeypatch):
+    from ui import media
+
+    _fake_runtime(monkeypatch)
+    a, b = tmp_path / "a.wav", tmp_path / "b.wav"
+    a.write_bytes(b"a" * 4096)
+    b.write_bytes(b"b" * 4096)
+    reads: list[str] = []
+    real = media._read_file
+    monkeypatch.setattr(media, "_read_file", lambda p: reads.append(p) or real(p))
+    register_mixer_media({"vocals": a}, keep_bytes=True)
+    register_mixer_media({"vocals": a}, keep_bytes=True)
+    assert len(reads) == 1
+    a.write_bytes(b"A" * 4096)
+    os.utime(a, ns=(1, 1))
+    register_mixer_media({"vocals": a}, keep_bytes=True)
+    assert len(reads) == 2
+    register_mixer_media({"bass": b}, keep_bytes=True)
+    assert [Path(p).name for p in media._held_bytes] == ["b.wav"]
+    media._held_bytes.clear()
+
+
+def test_other_media_still_registers_by_path(tmp_path: Path, monkeypatch):
+    mgr = _fake_runtime(monkeypatch)
+    pdf = tmp_path / "tab.pdf"
+    pdf.write_bytes(b"%PDF")
+    from ui.media import media_url_for_file
+
+    media_url_for_file(pdf, coordinates="tab")
+    assert mgr.added == [(str(pdf.resolve()), "tab")]

@@ -33,6 +33,7 @@ This policy describes how Audio Tools handles information when you use the hoste
 | Audio you select and separation outputs | Local processing | App data directory (`AUDIO_TOOLS_DATA_DIR` or default under the install) |
 | UI preferences (theme, Lite/Pro) | Convenience | Local files |
 | YouTube URLs you paste (optional) | Local download when that feature is used | Processed on your machine |
+| Update check (installed app, once a day) | Asks GitHub for the newest version number. GitHub sees your IP address; no account, song or usage details are sent. Turn it off in Settings → About | The newest version number, in a local file |
 
 Desktop does not set the website auth cookie.
 
@@ -51,12 +52,12 @@ We do not sell personal data. We do not run ad networks in this demo. Hosting, d
 ## Retention
 
 - **Website:** kept until you delete your account/data, or the operator wipes the demo environment.
-- **Desktop:** kept until you clear local run data in Settings or remove the data directory / uninstall.
+- **Desktop:** kept until you delete songs on Home and empty Deleted songs in Settings → Storage, or remove the app's data folder.
 
 ## Your choices and requests
 
 - **Website — access / deletion:** Settings → Delete my account & data, or email orallojohnjames@gmail.com.
-- **Desktop — local files:** Settings → Clear local run data, or delete the data directory shown there.
+- **Desktop — local files:** delete songs on Home, then Settings → Storage → Deleted songs → Empty.
 - **Corrections / questions:** orallojohnjames@gmail.com.
 
 We aim to respond to privacy emails in a reasonable time; there is no guaranteed SLA.

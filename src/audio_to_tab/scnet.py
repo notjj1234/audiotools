@@ -22,6 +22,8 @@ from __future__ import annotations
 import importlib.util
 import logging
 from collections import deque
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 
 import numpy as np
@@ -110,6 +112,7 @@ def run_scnet_model(
     output_root: Path,
     *,
     device: str = "cpu",
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Path]:
     """
     4-stem SCNet into ``output_root/guitar_scnet/<track>/``.
@@ -130,7 +133,7 @@ def run_scnet_model(
 
     mix = _load_audio_stereo(src, SCNET_SAMPLE_RATE)
     mix, (mean, std) = _msst_normalize(mix)
-    sources = _demix_scnet(model, mix, dev)
+    sources = _demix_scnet(model, mix, dev, on_chunk_progress=on_chunk_progress)
     denormalized = sources * std + mean
 
     stems: dict[str, Path] = {}
@@ -187,7 +190,13 @@ def _msst_normalize(mix: np.ndarray) -> tuple[np.ndarray, tuple[float, float]]:
     return (mix - mean) / std, (mean, std)
 
 
-def _demix_scnet(model, mix, device) -> np.ndarray:
+def _demix_scnet(
+    model,
+    mix,
+    device,
+    *,
+    on_chunk_progress: Callable[[int, int], None] | None = None,
+) -> np.ndarray:
     """MSST generic-chunk overlap-add inference (batch_size=1, identical math)."""
     import torch
     import torch.nn.functional as F
@@ -218,6 +227,8 @@ def _demix_scnet(model, mix, device) -> np.ndarray:
     with torch.inference_mode():
         i = 0
         total = mix.shape[1]
+        total_chunks = max(1, (total + step - 1) // step)
+        chunks_done = 0
         while i < total:
             part = mix[:, i : i + chunk_size].to(device)
             chunk_len = part.shape[-1]
@@ -240,6 +251,10 @@ def _demix_scnet(model, mix, device) -> np.ndarray:
                         x[j, ..., :seg_len].float().cpu() * window[..., :seg_len]
                     )
                     counter[start : start + seg_len] += window[..., :seg_len]
+                chunks_done += len(batch)
+                if on_chunk_progress is not None:
+                    with suppress(Exception):
+                        on_chunk_progress(min(chunks_done, total_chunks), total_chunks)
                 batch.clear()
                 locations.clear()
 

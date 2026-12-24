@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -249,8 +250,35 @@ def _clear_ytdlp_cache() -> None:
         logger.debug("yt-dlp cache clear failed: %s", exc)
 
 
+_OFFLINE_RE = re.compile(
+    r"getaddrinfo failed|nodename nor servname|Name or service not known"
+    r"|Temporary failure in name resolution|Failed to establish a new connection"
+    r"|Network is unreachable|Unable to connect to proxy",
+    re.IGNORECASE,
+)
+_YTDLP_PREFIX_RE = re.compile(r"^(?:\x1b\[[\d;]*m|ERROR:|\[[\w:]+\] [\w-]+:|\s)+")
+_YOUTUBE_DETAIL_MAX_CHARS = 160
+
+
+def _short_youtube_detail(exc: BaseException | None) -> str:
+    """yt-dlp's reason in one short line. Empty when the cause is no connection."""
+    text = str(exc or "").strip()
+    if _OFFLINE_RE.search(text):
+        return ""
+    text = _YTDLP_PREFIX_RE.sub("", text.split("(caused by", 1)[0])
+    text = " ".join(text.split())
+    if len(text) > _YOUTUBE_DETAIL_MAX_CHARS:
+        text = text[: _YOUTUBE_DETAIL_MAX_CHARS - 1].rsplit(" ", 1)[0] + "…"
+    return text or "unknown error"
+
+
 def _user_facing_youtube_error(last_exc: BaseException | None) -> YouTubeDownloadError:
-    detail = str(last_exc).strip() if last_exc else "unknown error"
+    detail = _short_youtube_detail(last_exc)
+    if not detail:
+        logger.warning("YouTube download could not connect: %s", last_exc)
+        return YouTubeDownloadError(
+            "Could not reach YouTube. Check your internet connection, then try again."
+        )
     parts = [
         "Could not download this YouTube video.",
         "Only public videos work (no login).",
@@ -394,11 +422,10 @@ def search_youtube_videos(
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"ytsearch{fetch_n}:{q}", download=False)
     except Exception as exc:
-        detail = str(exc).strip() or "unknown error"
-        raise YouTubeSearchError(
-            "Could not search YouTube. Check your connection and try again. "
-            f"Details: {detail}"
-        ) from exc
+        logger.warning("YouTube search failed: %s", exc)
+        detail = _short_youtube_detail(exc)
+        message = "Could not search YouTube. Check your internet connection, then try again."
+        raise YouTubeSearchError(f"{message} Details: {detail}" if detail else message) from exc
 
     entries = (info or {}).get("entries") or []
     hits: list[YouTubeSearchHit] = []

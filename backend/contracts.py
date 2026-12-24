@@ -136,6 +136,7 @@ class JobResponse(BaseModel):
     kind: JobKind = JobKind.tab
     stage: str = ""
     message: str = ""
+    percent: float | None = None
     error: str | None = None
     artifacts: dict[str, str] = Field(default_factory=dict)
     title: str | None = None
@@ -151,5 +152,6 @@ class JobEvent(BaseModel):
     stage: str
     message: str
     status: JobStatus
+    percent: float | None = None
     artifacts: dict[str, str] = Field(default_factory=dict)
     kind: JobKind | None = None

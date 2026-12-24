@@ -44,16 +44,32 @@ def test_sidebar_chord_markup_is_not_on_the_shell_or_other_pages():
         assert "att-sidebar-chord" not in (_ROOT / "ui" / "pages" / name).read_text(encoding="utf-8")
 
 
-def test_sidebar_chord_shows_accuracy_disclaimer_under_the_diagram():
+def test_sidebar_chord_is_labelled_an_estimate():
     isolate = (_ROOT / "ui" / "pages" / "isolate.py").read_text(encoding="utf-8")
     card = isolate[isolate.find("_SIDEBAR_CHORD_HTML") : isolate.find("def _render_sidebar_chord")]
-    assert 'class="att-sidebar-chord-disclaimer"' in card
-    assert "Not reliable" in card
+    assert ">Chord estimate</div>" in card
+    assert 'title="Chord names can be wrong."' in card
+    # A label is enough: the old box repeated "Not reliable" beside every song.
+    assert "Not reliable" not in card
     # The old "2–3 of every 10" figure had no measured source; no number is claimed.
     assert "of every 10" not in card
-    assert "Rough guide. Chord names can be wrong." in card
     assert "😀" not in card and "⚠️" not in card and "✨" not in card
-    diagram_at = card.find('class="att-sidebar-chord-diagram"')
-    disclaimer_at = card.find('class="att-sidebar-chord-disclaimer"')
-    assert diagram_at != -1 and disclaimer_at != -1
-    assert disclaimer_at > diagram_at
+
+
+def test_sidebar_chord_diagram_slot_reserves_its_height():
+    """The first posted chord must not push the disclaimer down (no layout shift)."""
+    import re
+    from pathlib import Path
+
+    from ui.pages.isolate import _SIDEBAR_CHORD_HTML
+
+    layout = (
+        Path(__file__).resolve().parents[1]
+        / "ui/stem_mixer_component/frontend/src/analysis.ts"
+    ).read_text(encoding="utf-8")
+    block = layout[layout.find("CHORD_DIAGRAM_LAYOUT") :]
+    width = re.search(r"width: (\d+)", block).group(1)
+    height = re.search(r"height: (\d+)", block).group(1)
+    rule = _SIDEBAR_CHORD_HTML[_SIDEBAR_CHORD_HTML.find(".att-sidebar-chord-diagram {") :]
+    rule = rule[: rule.find("}")]
+    assert f"aspect-ratio: {width} / {height}" in rule

@@ -18,7 +18,13 @@ _SRC = _REPO_ROOT / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from audio_to_tab.edition import desktop_edition, edition_display_label, edition_product_name
+from audio_to_tab.edition import (
+    EDITION_CPU,
+    desktop_edition,
+    edition_display_label,
+    edition_product_name,
+    normalize_edition,
+)
 
 
 def _resolve_data_dir() -> Path:
@@ -72,10 +78,11 @@ def desktop_app_version() -> str:
 
 
 def desktop_demo_blurb(version: str | None = None, edition: str | None = None) -> str:
-    """Sidebar / About copy: local demo, nothing hosted to scrape."""
+    """Sidebar version line. Names the edition only when it is not the usual one."""
     ver = version or desktop_app_version()
-    label = edition_display_label(edition if edition is not None else desktop_edition())
-    return f"Demo {ver} ({label}). No account."
+    kind = normalize_edition(edition) if edition is not None else desktop_edition()
+    label = "" if kind == EDITION_CPU else f" ({edition_display_label(kind)})"
+    return f"Version {ver}{label}"
 
 
 def _safe_upload_name(name: str | None) -> str:
@@ -191,11 +198,14 @@ def update_run_artifacts(run_dir: Path, updates: dict[str, str]) -> bool:
 
 def list_recent_runs(
     page: str,
-    limit: int = 10,
+    limit: int | None = 10,
     *,
     owner: str | None = None,
 ) -> list[dict]:
-    """Return metadata (plus ``run_dir``) for a page's most recent runs, newest first."""
+    """Return metadata (plus ``run_dir``) for a page's most recent runs, newest first.
+
+    ``limit=None`` returns every run.
+    """
     if not DATA_DIR.is_dir():
         return []
     runs: list[dict] = []
@@ -207,8 +217,10 @@ def list_recent_runs(
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except Exception:
             continue
-        if meta.get("page") != page:
+        if not isinstance(meta, dict) or meta.get("page") != page:
             continue
+        if not isinstance(meta.get("created_at"), (int, float)):
+            meta["created_at"] = 0.0
         if owner is not None and meta.get("owner") != owner:
             continue
         meta["run_dir"] = str(run_dir)
@@ -303,5 +315,5 @@ def clear_all_local_runs() -> tuple[int, int]:
 
 
 def legal_docs_dir() -> Path:
-    """Repo ``docs/legal`` when running from source; may be missing in freezes."""
+    """Privacy, terms and licences. The desktop build carries the same folder."""
     return _REPO_ROOT / "docs" / "legal"

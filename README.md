@@ -97,12 +97,14 @@ $env:AUDIO_TOOLS_EDITION = "cuda"
 .\.venv-desktop\Scripts\python.exe packaging/launcher.py
 ```
 
-**macOS (Apple Silicon / Intel)**
+**macOS (Apple Silicon)**
 ```bash
 python3.11 -m venv .venv-desktop
 source .venv-desktop/bin/activate
 python -m pip install --upgrade pip
-pip install -e ".[demucs,desktop,roformer,separator]"
+python -m pip install --no-deps -r packaging/locks/macos-arm64.txt
+python -m pip install --no-deps --upgrade yt-dlp
+python -m pip install --no-deps -e .
 
 .venv-desktop/bin/python packaging/launcher.py
 ```
@@ -111,14 +113,20 @@ pip install -e ".[demucs,desktop,roformer,separator]"
 
 ## Build installers (0.1.6)
 
+Each build installs the exact versions in `packaging/locks/` with `--no-deps`, the same
+as the release workflow. A plain `pip install -e ".[...]"` cannot work: the vocal
+separator needs numpy 2, and on Windows TensorFlow (pulled in by Basic Pitch) needs
+numpy 1. The locks leave TensorFlow out; Basic Pitch then uses its ONNX model.
+
 ### Windows CPU
 
 ```powershell
 py -3.11 -m venv .venv-desktop-cpu          
 .\.venv-desktop-cpu\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install --upgrade "torch>=2.2,<2.14" "torchaudio>=2.2,<2.12"
-pip install -e ".[demucs,desktop,roformer,separator]"
+python -m pip install --no-deps -r packaging/locks/windows-cpu.txt
+python -m pip install --no-deps --upgrade yt-dlp
+python -m pip install --no-deps -e .
 .\scripts\dev.ps1 mixer-build                  
 python packaging/bundle_ffmpeg.py
 $env:AUDIO_TOOLS_EDITION = "cpu"
@@ -133,9 +141,9 @@ powershell -ExecutionPolicy Bypass -File packaging/make_windows_installer.ps1 -F
 py -3.11 -m venv .venv-desktop               
 .\.venv-desktop\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install --upgrade "torch>=2.2,<2.14" "torchaudio>=2.2,<2.12" --index-url https://download.pytorch.org/whl/cu126
-pip install "bs-roformer-infer>=0.1.5"
-pip install -e ".[demucs,desktop,separator]"
+python -m pip install --no-deps -r packaging/locks/windows-cuda.txt
+python -m pip install --no-deps --upgrade yt-dlp
+python -m pip install --no-deps -e .
 .\scripts\dev.ps1 mixer-build                  
 python packaging/bundle_ffmpeg.py
 $env:AUDIO_TOOLS_EDITION = "both"
@@ -163,8 +171,9 @@ cd <repo>
 python3.11 -m venv .venv-desktop
 source .venv-desktop/bin/activate
 python -m pip install --upgrade pip
-python -m pip install --upgrade "torch>=2.2,<2.14" "torchaudio>=2.2,<2.12"
-pip install -e ".[demucs,desktop,roformer,separator]"
+python -m pip install --no-deps -r packaging/locks/macos-arm64.txt
+python -m pip install --no-deps --upgrade yt-dlp
+python -m pip install --no-deps -e .
 
 make mixer-build
 make desktop-bundle-ffmpeg
@@ -177,25 +186,9 @@ make desktop-pkg
 
 ### macOS Intel (x64)
 
-**On an Intel Mac:** same steps as Apple Silicon above.
-
-**On an Apple Silicon Mac** (Rosetta x86_64 freeze):
-
-```bash
-
-arch -x86_64 python3.11 -m venv .venv-desktop-x64
-source .venv-desktop-x64/bin/activate
-python -m pip install --upgrade pip
-python -m pip install --upgrade "torch>=2.2,<2.14" "torchaudio>=2.2,<2.12"
-pip install -e ".[demucs,desktop,roformer,separator]"
-
-make mixer-build
-.venv-desktop-x64/bin/python packaging/bundle_ffmpeg.py
-.venv-desktop-x64/bin/python -m PyInstaller packaging/audio_tools.spec --noconfirm --clean
-./packaging/make_pkg.sh
-```
-
-→ `~/Downloads/AudioTools-0.1.6-macos-x64-intel.pkg`
+No longer built. torchcodec, which torchaudio needs to read and write audio, no longer
+ships for Intel Macs. The last Intel installer is `AudioTools-0.1.6-macos-x64-intel.pkg`
+on the 0.1.6 release.
 
 ---
 

@@ -1,15 +1,14 @@
 [theme]
 base = "dark"
 primaryColor = "#f6ad49"
-backgroundColor = "#192542"
-secondaryBackgroundColor = "#2A4467"
-textColor = "#F4F7FB"
-# Inline code defaults to green on dark; keep it in the navy family.
-codeTextColor = "#D5DEEA"
-codeBackgroundColor = "#142033"
-# Links are amber like headings (DESIGN.md); Streamlit's default is a blue
-# that is off-palette on navy.
-linkColor = "#F6AD49"
+backgroundColor = "#1C1C1E"
+secondaryBackgroundColor = "#262629"
+textColor = "#F5F5F7"
+# Inline code defaults to green on dark; keep it in the studio neutral scale.
+codeTextColor = "#C7C7CC"
+codeBackgroundColor = "#131315"
+# Amber accent is reserved for primary actions and links.
+linkColor = "#f6ad49"
 
 [browser]
 gatherUsageStats = false
@@ -19,6 +18,11 @@ serverAddress = "127.0.0.1"
 # Print and Record screen are built into viewer mode. Minimal keeps About
 # and drops those two. Appearance lives on the Settings page.
 toolbarMode = "minimal"
+[runner]
+# Streamlit forces gc.collect() after every run; with torch loaded that held the
+# GIL ~54 ms per rerun. Python's own collector still runs.
+postScriptGC = false
+
 [server]
 headless = true
 address = "127.0.0.1"

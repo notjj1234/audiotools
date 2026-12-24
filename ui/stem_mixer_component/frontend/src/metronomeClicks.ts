@@ -142,19 +142,21 @@ function synthClickWave(
   return out;
 }
 
+/** Adds `wave` × `gain` at each time into `out` (allocated when omitted). */
 function placeClicks(
   times: number[],
   sr: number,
   length: number,
-  wave: Float32Array
-): Float32Array {
-  const out = new Float32Array(length);
+  wave: Float32Array,
+  out: Float32Array<ArrayBuffer> = new Float32Array(length),
+  gain = 1
+): Float32Array<ArrayBuffer> {
   for (const t of times) {
     const start = Math.round(t * sr);
     if (start < 0 || start >= length) continue;
     const end = Math.min(length, start + wave.length);
     for (let i = start, j = 0; i < end; i++, j++) {
-      out[i]! += wave[j]!;
+      out[i]! += gain * wave[j]!;
     }
   }
   return out;
@@ -199,7 +201,7 @@ export function buildMetronomeAudioBuffer(
   const beatWave = synthClickWave(sr, preset.beatHz, preset.duration, preset.decay);
   const downWave = synthClickWave(sr, preset.downHz, preset.duration, preset.decay);
 
-  let clicks: Float32Array;
+  let clicks: Float32Array<ArrayBuffer>;
   if (opts.accent) {
     const downs1x = downbeatTimes1x(
       times1x,
@@ -210,10 +212,7 @@ export function buildMetronomeAudioBuffer(
     const downSet = new Set(down.map((t) => t.toFixed(6)));
     const others = audible.filter((t) => !downSet.has(t.toFixed(6)));
     clicks = placeClicks(down.length ? down : audible.slice(0, 1), sr, n, downWave);
-    if (others.length) {
-      const beat = placeClicks(others, sr, n, beatWave);
-      for (let i = 0; i < n; i++) clicks[i]! += ORDINARY_MIX * beat[i]!;
-    }
+    if (others.length) placeClicks(others, sr, n, beatWave, clicks, ORDINARY_MIX);
   } else {
     clicks = placeClicks(audible, sr, n, beatWave);
   }
@@ -226,12 +225,8 @@ export function buildMetronomeAudioBuffer(
   }
 
   const buf = ctx.createBuffer(2, n, sr);
-  const left = new Float32Array(clicks.length);
-  left.set(clicks);
-  buf.copyToChannel(left, 0);
-  const right = new Float32Array(clicks.length);
-  right.set(clicks);
-  buf.copyToChannel(right, 1);
+  buf.copyToChannel(clicks, 0);
+  buf.copyToChannel(clicks, 1);
   return buf;
 }
 

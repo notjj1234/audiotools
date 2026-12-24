@@ -12,6 +12,7 @@ import multiprocessing
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ui.common import DATA_DIR, delete_run, run_output_dir
+from ui.library_song import delete_library_song
 
 _JOBS_SUBDIR = "isolate_jobs"
 # Region start per run folder name, kept after a job record is forgotten.
@@ -244,6 +246,104 @@ _MISSING_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 _ERROR_MAX_CHARS = 160
+NO_SOUND_MESSAGE = "This file has no sound in it."
+UNREADABLE_FILE_MESSAGE = (
+    "This file could not be read. It may be damaged, or not really an audio file."
+)
+# Problems with the file itself: running it again fails the same way.
+_FILE_PROBLEMS = frozenset({NO_SOUND_MESSAGE, UNREADABLE_FILE_MESSAGE})
+_READ_CHECK_TIMEOUT_SEC = 30
+# First match wins: a full disk or lost connection often surfaces as an ffmpeg
+# or Demucs failure, so those come before the file itself is blamed.
+_PLAIN_ERRORS = (
+    (
+        re.compile(r"No space left on device|not enough space on the disk|Errno 28\b", re.IGNORECASE),
+        "The disk is full. Free some space, then try again.",
+    ),
+    (
+        re.compile(r"out of memory|OutOfMemoryError|MemoryError|not enough memory", re.IGNORECASE),
+        "There was not enough memory. Close other apps or choose a shorter section, then try again.",
+    ),
+    (
+        re.compile(
+            r"URLError|getaddrinfo failed|nodename nor servname|Name or service not known"
+            r"|Temporary failure in name resolution|Failed to establish a new connection"
+            r"|Network is unreachable|Failed to download \S+ weights"
+            r"|Failed to download verified weights",
+            re.IGNORECASE,
+        ),
+        "A needed download did not finish. Check your internet connection, then try again.",
+    ),
+    (
+        re.compile(r"Process exited before completion", re.IGNORECASE),
+        "It stopped before it finished. Audio Tools may have been closed or run out of memory.",
+    ),
+    (
+        re.compile(r"does not contain any stream|matches no streams", re.IGNORECASE),
+        NO_SOUND_MESSAGE,
+    ),
+    (
+        re.compile(
+            r"Invalid data found when processing input|moov atom not found|Format not recognised",
+            re.IGNORECASE,
+        ),
+        UNREADABLE_FILE_MESSAGE,
+    ),
+)
+
+
+_DISK_BASE_BYTES = 1024**3
+# A song's tracks are uncompressed, and the working copies double that while it runs.
+_DISK_BYTES_PER_SEC = 3 * 1024**2
+
+
+def disk_space_problem(duration_sec: float | None = None) -> str | None:
+    """Why there is no room to separate a song this long, or None when there is.
+
+    A disk that fills up mid-song throws away everything done so far.
+    """
+    needed = _DISK_BASE_BYTES + int(max(0.0, float(duration_sec or 0.0)) * _DISK_BYTES_PER_SEC)
+    try:
+        free = shutil.disk_usage(DATA_DIR).free
+    except OSError:
+        return None
+    if free >= needed:
+        return None
+    return (
+        f"Not enough disk space: this needs about {needed / 1024**3:.1f} GB and "
+        f"{free / 1024**3:.1f} GB is free. Free some space, then try again."
+    )
+
+
+def retry_can_help(error: str | None) -> bool:
+    """False when the file itself is the problem, so Try again would fail the same way."""
+    return format_job_error(error) not in _FILE_PROBLEMS
+
+
+def unreadable_audio_reason(path: Path) -> str | None:
+    """Why a file cannot be opened at all, or None when it opens.
+
+    Asked when its length is unknown, so a broken file is named on the setup
+    screen instead of after Separate. Without ffmpeg nothing is blocked.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    from audio_to_tab.subprocess_util import subprocess_run_kwargs
+
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_READ_CHECK_TIMEOUT_SEC,
+            **subprocess_run_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    plain = format_job_error(result.stderr)
+    return plain if plain in _FILE_PROBLEMS else None
 
 
 def format_job_error(error: str | None) -> str:
@@ -260,6 +360,9 @@ def format_job_error(error: str | None) -> str:
             continue
         cleaned_lines.append(line)
     cleaned = " ".join(cleaned_lines).strip() or text
+    for pattern, plain in _PLAIN_ERRORS:
+        if pattern.search(cleaned):
+            return plain
     if _MISSING_FILE_RE.search(cleaned):
         return "Missing stem file"
     cleaned = _QUOTED_ABS_PATH_RE.sub("", cleaned)
@@ -872,15 +975,42 @@ def remove_job(job_id: str) -> bool:
     return _delete_job_folder(job_id)
 
 
+def _move_song_to_deleted(run_dir: str) -> bool:
+    """Move a song into Home's Deleted list. True when it has left the library.
+
+    A song being analysed stays: the analysis would recreate its folder, and the
+    song could not be recovered over it.
+    """
+    folder = Path(run_dir).resolve()
+    if folder.parent != DATA_DIR.resolve():
+        return False
+    if not folder.exists():
+        return True
+    analysis = read_background_analysis_status()
+    if analysis.get("state") == "analysing" and _same_run_path(
+        str(analysis.get("run_dir") or ""), run_dir
+    ):
+        return False
+    try:
+        return delete_library_song(folder, DATA_DIR) is not None
+    except OSError:
+        # Open in another program, say. Nothing moved; the caller tells the user.
+        return False
+
+
 def delete_finished_job(job: dict[str, Any]) -> dict[str, Any]:
-    """Remove a succeeded job record and its run directory (stems on disk)."""
+    """Move a succeeded job's song to Deleted and drop the job record."""
     if job.get("status") != "succeeded":
         return {"ok": False, "run_dir": None}
     job_id = str(job.get("id") or "")
     run_dir = str(job.get("run_dir") or "") or None
+    moved = bool(run_dir) and _move_song_to_deleted(run_dir)
+    if run_dir and not moved and Path(run_dir).is_dir():
+        return {"ok": False, "run_dir": run_dir}
+    # Keeps the song's video start time, which a recovered song needs.
+    forgotten = forget_jobs_for_run(run_dir) if run_dir else 0
     removed = bool(job_id) and remove_job(job_id)
-    deleted_run = bool(run_dir) and delete_run(run_dir)
-    return {"ok": bool(removed or deleted_run), "run_dir": run_dir}
+    return {"ok": bool(removed or forgotten or moved), "run_dir": run_dir}
 
 
 def delete_all_finished_jobs(jobs: list[dict[str, Any]]) -> list[str]:
@@ -951,7 +1081,7 @@ def succeeded_jobs_for_mix_tab(tab_id: str) -> list[dict[str, Any]]:
 
 
 def delete_library_run(run_dir: str) -> bool:
-    """Remove a mixer run and every succeeded queue job that points at it."""
+    """Move a mixer run to Deleted and drop every succeeded job that points at it."""
     wanted = str(run_dir or "")
     if not wanted:
         return False
@@ -959,7 +1089,7 @@ def delete_library_run(run_dir: str) -> bool:
     for job in succeeded_jobs_for_mix_tab(wanted):
         result = delete_finished_job(job)
         ok = ok or bool(result.get("ok"))
-    ok = bool(delete_run(wanted)) or ok
+    ok = _move_song_to_deleted(wanted) or ok
     return ok
 
 
@@ -1166,7 +1296,7 @@ def _run_one_job(job_id: str) -> None:
 
 
 def _run_one_job_inner(job_id: str) -> None:
-    from audio_to_tab.isolate import IsolateConfig, JobAborted, separate_stems
+    from audio_to_tab.isolate import IsolateConfig, JobAborted, probe_duration_sec, separate_stems
     from audio_to_tab.hardware import (
         get_desktop_probe,
         recommended_cpu_threads,
@@ -1215,6 +1345,20 @@ def _run_one_job_inner(job_id: str) -> None:
     clip_sec = spec.audio_duration_sec
     if clip_sec is None:
         clip_sec = spec.max_duration_sec
+    if clip_sec is None:
+        # Batch songs arrive without one, which cost them their length on Home,
+        # their time estimate and their sections.
+        clip_sec = probe_duration_sec(spec.audio_path)
+    if problem := disk_space_problem(clip_sec):
+        write_status(
+            job_id,
+            status="failed",
+            stage="error",
+            message=problem,
+            error=problem,
+            finished_at=time.time(),
+        )
+        return
     # Never run a job on an accelerator this host cannot use (CUDA stays fail-
     # closed; an MPS request on an ineligible Mac downgrades to CPU).
     probe = get_desktop_probe()
@@ -1270,18 +1414,42 @@ def _run_one_job_inner(job_id: str) -> None:
     if spec.reseparate_from:
         config.emit_metronome = False
 
-    progress_state: dict[str, Any] = {"stage": "ingest", "stage_started_wall": started}
+    progress_state: dict[str, Any] = {
+        "stage": "ingest",
+        "stage_started_wall": started,
+        "chunks_started_wall": None,
+        "last_write_wall": 0.0,
+        "last_phase": None,
+        "max_progress": 0.0,
+    }
 
     def on_progress(stage: str, message: str) -> None:
         now = time.time()
-        if stage != progress_state["stage"]:
+        stage_changed = stage != progress_state["stage"]
+        if stage_changed:
             progress_state["stage_started_wall"] = now
+            progress_state["chunks_started_wall"] = None
+            progress_state["last_phase"] = None
         progress_state["stage"] = stage
         active = resolve_active_stage(stage, stages)
         elapsed_in = now - float(progress_state["stage_started_wall"])
         stage_est = estimated_stage_seconds(active, stages, job_estimate)
         intra, _est = intra_stage_fraction(elapsed_in, stage_est)
-        pct = stage_progress_percent(active, stages=stages, intra=intra)
+        pct = max(
+            float(progress_state["max_progress"]),
+            stage_progress_percent(active, stages=stages, intra=intra),
+        )
+        progress_state["max_progress"] = pct
+        progress_state["last_write_wall"] = now
+        extra_progress: dict[str, Any] = {"heartbeat_at": now}
+        if stage_changed:
+            extra_progress.update(
+                stage_progress=None,
+                stage_units_done=None,
+                stage_units_total=None,
+                stage_phase=None,
+                chunks_started_at=None,
+            )
         write_status(
             job_id,
             status="running",
@@ -1291,6 +1459,57 @@ def _run_one_job_inner(job_id: str) -> None:
             title=spec.title,
             **eta_fields,
             stage_started_at=progress_state["stage_started_wall"],
+            **extra_progress,
+        )
+
+    def on_stage_progress(
+        stage: str,
+        fraction: float,
+        units_done: int | None,
+        units_total: int | None,
+        phase: str,
+    ) -> None:
+        now = time.time()
+        frac = min(1.0, max(0.0, float(fraction)))
+        if stage != progress_state["stage"]:
+            progress_state["stage"] = stage
+            progress_state["stage_started_wall"] = now
+            progress_state["chunks_started_wall"] = None
+            progress_state["last_phase"] = None
+        if progress_state["chunks_started_wall"] is None and (
+            frac > 0.0 or (units_done is not None and units_done > 0)
+        ):
+            progress_state["chunks_started_wall"] = now
+        phase_changed = phase != progress_state["last_phase"]
+        is_milestone = (
+            phase_changed
+            or units_done == 1
+            or (units_done is not None and units_total is not None and units_done >= units_total)
+        )
+        if not is_milestone and (now - float(progress_state["last_write_wall"])) < 0.4:
+            return
+        progress_state["last_phase"] = phase
+        progress_state["last_write_wall"] = now
+        active = resolve_active_stage(stage, stages)
+        pct = max(
+            float(progress_state["max_progress"]),
+            stage_progress_percent(active, stages=stages, intra=frac),
+        )
+        progress_state["max_progress"] = pct
+        write_status(
+            job_id,
+            status="running",
+            stage=active,
+            progress=pct,
+            stage_progress=frac,
+            stage_units_done=units_done,
+            stage_units_total=units_total,
+            stage_phase=phase,
+            stage_started_at=progress_state["stage_started_wall"],
+            chunks_started_at=progress_state["chunks_started_wall"],
+            heartbeat_at=now,
+            title=spec.title,
+            **eta_fields,
         )
 
     def should_abort() -> bool:
@@ -1313,17 +1532,25 @@ def _run_one_job_inner(job_id: str) -> None:
     tab_warning: str | None = None
 
     try:
-        artifacts = separate_stems(
-            audio_path=Path(spec.audio_path),
-            output_dir=Path(spec.output_dir),
-            config=config,
-            on_progress=on_progress,
-            should_abort=should_abort,
-            checkpoint_dir=_checkpoint_dir(job_id),
-            completed_stages=completed_stages,
-            on_stage_complete=on_stage_complete,
-            subprocess_timeout_sec=subprocess_timeout_sec,
-        )
+        import inspect
+
+        sep_kwargs: dict[str, Any] = {
+            "audio_path": Path(spec.audio_path),
+            "output_dir": Path(spec.output_dir),
+            "config": config,
+            "on_progress": on_progress,
+            "should_abort": should_abort,
+            "checkpoint_dir": _checkpoint_dir(job_id),
+            "completed_stages": completed_stages,
+            "on_stage_complete": on_stage_complete,
+            "subprocess_timeout_sec": subprocess_timeout_sec,
+        }
+        sig = inspect.signature(separate_stems)
+        if "on_stage_progress" in sig.parameters or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            sep_kwargs["on_stage_progress"] = on_stage_progress
+        artifacts = separate_stems(**sep_kwargs)
         cleanup_mix_artifacts(Path(spec.output_dir))
 
         if run_analysis:
@@ -1602,6 +1829,7 @@ _DIAGNOSTIC_KEYS = frozenset(
         "bass_bleed_diagnostics",
         "guitar_prerefine",
         "guitar_refined",
+        "debug_telemetry_bundle",
     }
 )
 _MIXER_RESET_KEYS = (
@@ -2077,7 +2305,7 @@ def _stop_analysis_child(proc: multiprocessing.Process) -> None:
 def _library_for_background() -> list[dict]:
     from ui.pages.home import library_rows
 
-    return library_rows(None, limit=10000)
+    return library_rows(None)
 
 
 def _poll_background_analysis() -> None:
@@ -2285,6 +2513,7 @@ def _analysis_metadata(result: Any | None) -> dict[str, Any] | None:
     if result is None:
         return None
     return {
+        "duration_sec": result.duration_sec,
         "bpm": result.bpm,
         "bpm_confidence": result.bpm_confidence,
         "key": result.key,

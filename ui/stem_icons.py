@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import base64
 
-# Yellow-orange on unselected tiles; Tyrian blue on the yellow selected button.
+# Amber on unselected tiles; deep neutral ink on the selected amber tile or light mode.
 # Streamlit primary button DOM does not reliably accept a CSS filter on Markdown <img>.
 _PRIMARY = "#f6ad49"
-_ON_PRIMARY = "#192542"
+_ON_PRIMARY = "#141416"
 _ATTRS = (
     f'xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
-    f'stroke="{_PRIMARY}" stroke-width="2.25" stroke-linecap="round" '
+    f'stroke="{_PRIMARY}" stroke-width="1.75" stroke-linecap="round" '
     f'stroke-linejoin="round"'
 )
 
@@ -97,9 +97,28 @@ _METRONOME = _svg(
     '<circle cx="12" cy="14" r="8"/>'
 )
 
+# Lucide: guitar (ISC) + subtle spark for Lead guitar, strum bars for Rhythm guitar.
+_LEAD_GUITAR = _svg(
+    '<path d="m11.9 12.1 4.514-4.514"/>'
+    '<path d="M20.1 2.3a1 1 0 0 0-1.4 0l-1.114 1.114A2 2 0 0 0 17 4.828v1.344a2 2 0 0 1-.586 1.414A2 2 0 0 1 17.828 7h1.344a2 2 0 0 0 1.414-.586L21.7 5.3a1 1 0 0 0 0-1.4z"/>'
+    '<path d="m6 16 2 2"/>'
+    '<path d="M8.2 9.9C8.7 8.8 9.8 8 11 8c2.8 0 5 2.2 5 5 0 1.2-.8 2.3-1.9 2.8l-.9.4A2 2 0 0 0 12 18a4 4 0 0 1-4 4c-3.3 0-6-2.7-6-6a4 4 0 0 1 4-4 2 2 0 0 0 1.8-1.2z"/>'
+    '<path d="M6 3v3"/><path d="M4.5 4.5h3"/>'
+)
+
+_RHYTHM_GUITAR = _svg(
+    '<path d="m11.9 12.1 4.514-4.514"/>'
+    '<path d="M20.1 2.3a1 1 0 0 0-1.4 0l-1.114 1.114A2 2 0 0 0 17 4.828v1.344a2 2 0 0 1-.586 1.414A2 2 0 0 1 17.828 7h1.344a2 2 0 0 0 1.414-.586L21.7 5.3a1 1 0 0 0 0-1.4z"/>'
+    '<path d="m6 16 2 2"/>'
+    '<path d="M8.2 9.9C8.7 8.8 9.8 8 11 8c2.8 0 5 2.2 5 5 0 1.2-.8 2.3-1.9 2.8l-.9.4A2 2 0 0 0 12 18a4 4 0 0 1-4 4c-3.3 0-6-2.7-6-6a4 4 0 0 1 4-4 2 2 0 0 0 1.8-1.2z"/>'
+    '<line x1="16" x2="21" y1="16" y2="16"/><line x1="16" x2="21" y1="19.5" y2="19.5"/>'
+)
+
 STEM_ICON_SVG: dict[str, str] = {
     "vocals": _MIC,
     "guitar": _GUITAR,
+    "lead_guitar": _LEAD_GUITAR,
+    "rhythm_guitar": _RHYTHM_GUITAR,
     "bass": _BASS,
     "drums": _DRUMS,
     "piano": _PIANO,

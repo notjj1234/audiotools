@@ -4,14 +4,35 @@
 }
 
 {$ATT_SITE_ADDRESS:localhost} {
-	encode gzip
+	encode zstd gzip
 
 	handle /v1/* {
 		reverse_proxy api:8000
 	}
 
+	# Vite names bundles by content hash, so they never change in place. Own
+	# block: a missing bundle must 404, not get index.html cached as immutable.
+	handle /assets/* {
+		root * /srv
+		header Cache-Control "public, max-age=31536000, immutable" {
+			match status 2xx
+		}
+		file_server
+	}
+
+	# Font files keep fixed names; cache long but not forever.
+	handle /fonts/* {
+		root * /srv
+		header Cache-Control "public, max-age=2592000" {
+			match status 2xx
+		}
+		file_server
+	}
+
+	# index.html (and SPA routes served as it) names the current bundles.
 	handle {
 		root * /srv
+		header Cache-Control "no-cache"
 		try_files {path} /index.html
 		file_server
 	}

@@ -2,7 +2,9 @@
 @import url("./iframe-theme.css");
 
 :root {
-  font-family: "Satoshi", system-ui, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Satoshi", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 * {
@@ -95,7 +97,8 @@ button:focus-visible {
 #waveform {
   width: 100%;
   min-height: 96px;
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg, 10px);
+  border: 1px solid var(--border);
   overflow: hidden;
   background: var(--waveform-bg);
 }

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import time
@@ -35,6 +36,7 @@ from ui.theme_presets import (
     ACCENT_TOKENS,
     BASE_TOKENS_DARK,
     BASE_TOKENS_LIGHT,
+    ON_ACCENT,
     SIGNAL_TOKENS,
     THEME_PRESETS,
     TYRIAN_BASE_DARK,
@@ -427,12 +429,11 @@ OUTCOME_CARDS: dict[str, dict[str, str | int]] = {
     "band": {
         "label": "Every part separately",
         "help": (
-            "Vocals, drums, bass, and guitar as separate tracks. Guitar can still "
-            "pick up other instruments. Lite Faster is quicker than Balanced — not "
-            "the same quality."
+            "Vocals, drums, bass, and lead & rhythm guitar as separate tracks. "
+            "If the song only has one guitar, unselect Lead guitar below and keep Rhythm guitar."
         ),
-        "stems_line": "Vocals · Drums · Bass · Guitar",
-        "n_tracks": 4,
+        "stems_line": "Vocals · Drums · Bass · Lead & Rhythm guitar",
+        "n_tracks": 5,
     },
     "guitar": {
         "label": "Guitar on its own",
@@ -651,6 +652,147 @@ CUSTOM_STEM_TILE_ORDER: tuple[str, ...] = (
     "piano",
     "other",
 )
+# Visual tiles in "Or pick tracks": guitar is always shown as Lead + Rhythm so
+# both are included by default and one-guitar songs just unselect Lead.
+PICK_TRACK_TILE_ORDER: tuple[str, ...] = (
+    "vocals",
+    "lead_guitar",
+    "rhythm_guitar",
+    "bass",
+    "drums",
+    "piano",
+    "other",
+)
+PICK_TRACK_TILE_LABELS: dict[str, str] = {
+    "vocals": "Vocals",
+    "lead_guitar": "Lead guitar",
+    "rhythm_guitar": "Rhythm guitar",
+    "bass": "Bass",
+    "drums": "Drums",
+    "piano": "Piano",
+    "other": "Other",
+}
+GUITAR_PICK_TILES: tuple[str, str] = ("lead_guitar", "rhythm_guitar")
+ISOLATE_LEAD_GUITAR_KEY = "isolate_pick_lead_guitar"
+ISOLATE_RHYTHM_GUITAR_KEY = "isolate_pick_rhythm_guitar"
+ONE_GUITAR_PICK_HINT = (
+    "Only one guitar in the song? Unselect Lead guitar and keep Rhythm guitar."
+)
+
+
+def options_include_guitar(option_ids: Iterable[str]) -> bool:
+    """True when any guitar track option is active in ``option_ids``."""
+    return any(str(oid) in GUITAR_TRACK_OPTION_IDS for oid in (option_ids or ()))
+
+
+def guitar_split_tile_states(
+    session: Mapping[str, Any],
+    *,
+    guitar_selected: bool,
+) -> tuple[bool, bool]:
+    """Return ``(lead_on, rhythm_on)`` for the Lead guitar / Rhythm guitar tiles.
+
+    Defaults to both ON whenever guitar is selected.
+    """
+    if not guitar_selected:
+        return (False, False)
+    has_lead = ISOLATE_LEAD_GUITAR_KEY in session
+    has_rhythm = ISOLATE_RHYTHM_GUITAR_KEY in session
+    if not has_lead and not has_rhythm:
+        return (True, True)
+    lead_on = bool(session.get(ISOLATE_LEAD_GUITAR_KEY, True))
+    rhythm_on = bool(session.get(ISOLATE_RHYTHM_GUITAR_KEY, True))
+    if not lead_on and not rhythm_on:
+        return (True, True)
+    return (lead_on, rhythm_on)
+
+
+def sync_guitar_tiles_for_outcome(
+    session: MutableMapping[str, Any],
+    card_id: str,
+) -> None:
+    """Keep Lead/Rhythm tile flags aligned when an outcome preset card is picked."""
+    with_guitar = card_id in ("band", "guitar")
+    session[ISOLATE_LEAD_GUITAR_KEY] = with_guitar
+    session[ISOLATE_RHYTHM_GUITAR_KEY] = with_guitar
+    session["isolate_lead_rhythm"] = with_guitar
+
+
+def ensure_guitar_tiles_initialized(
+    session: MutableMapping[str, Any],
+    *,
+    guitar_selected: bool,
+) -> tuple[bool, bool]:
+    """Seed Lead/Rhythm tile flags on first render and sync ``isolate_lead_rhythm``."""
+    lead_on, rhythm_on = guitar_split_tile_states(
+        session, guitar_selected=guitar_selected
+    )
+    if guitar_selected:
+        if ISOLATE_LEAD_GUITAR_KEY not in session:
+            session[ISOLATE_LEAD_GUITAR_KEY] = lead_on
+        if ISOLATE_RHYTHM_GUITAR_KEY not in session:
+            session[ISOLATE_RHYTHM_GUITAR_KEY] = rhythm_on
+        if "isolate_lead_rhythm" not in session:
+            session["isolate_lead_rhythm"] = bool(lead_on and rhythm_on)
+    else:
+        session[ISOLATE_LEAD_GUITAR_KEY] = False
+        session[ISOLATE_RHYTHM_GUITAR_KEY] = False
+        session["isolate_lead_rhythm"] = False
+    return (lead_on, rhythm_on)
+
+
+def toggle_guitar_part_tile(
+    session: MutableMapping[str, Any],
+    part: str,
+    option_ids: Iterable[str],
+    *,
+    roformer_available: bool,
+    prefer_roformer: bool = True,
+    guitar_option: str | None = None,
+) -> list[str]:
+    """Toggle ``lead_guitar`` or ``rhythm_guitar`` in the stem grid.
+
+    - Both on → guitar stem + lead/rhythm split enabled.
+    - Rhythm only (or Lead only) → guitar stem, single-guitar mode (no split).
+    - Both off → guitar stem removed.
+    """
+    current = [str(x) for x in (option_ids or ())]
+    was_karaoke = current == [VOCALS_INSTRUMENTAL_OPTION_ID]
+    if was_karaoke:
+        current = []
+    guitar_was_on = "guitar" in custom_stems_from_options(current)
+    lead_on, rhythm_on = guitar_split_tile_states(
+        session, guitar_selected=guitar_was_on
+    )
+    if part == "lead_guitar":
+        lead_on = not lead_on
+    elif part == "rhythm_guitar":
+        rhythm_on = not rhythm_on
+    else:
+        return current
+
+    session[ISOLATE_LEAD_GUITAR_KEY] = lead_on
+    session[ISOLATE_RHYTHM_GUITAR_KEY] = rhythm_on
+    session["isolate_lead_rhythm"] = bool(lead_on and rhythm_on)
+
+    want_guitar = lead_on or rhythm_on
+    if want_guitar and not guitar_was_on:
+        return toggle_custom_stem_options(
+            current,
+            "guitar",
+            roformer_available=roformer_available,
+            prefer_roformer=prefer_roformer,
+            guitar_option=guitar_option,
+        )
+    if not want_guitar and guitar_was_on:
+        return toggle_custom_stem_options(
+            current,
+            "guitar",
+            roformer_available=roformer_available,
+            prefer_roformer=prefer_roformer,
+            guitar_option=guitar_option,
+        )
+    return current
 STEM_TO_TRACK_OPTION: dict[str, str] = {
     "vocals": "vocals_demucs",
     "drums": "drums_demucs",
@@ -982,6 +1124,11 @@ def upload_fingerprint(uploaded: Any) -> str | None:
     return f"{name}:{size}"
 
 
+def upload_title(filename: str) -> str:
+    """Song title from an uploaded file's name. Browsers send ``"`` as ``%22``."""
+    return Path(filename).stem.replace("%22", '"')
+
+
 def sync_output_name_on_upload(
     uploaded: Any,
     *,
@@ -996,7 +1143,7 @@ def sync_output_name_on_upload(
     fp = upload_fingerprint(uploaded)
     if fp is None or fp == last_fp:
         return fp, output_name, False
-    new_name = Path(uploaded.name).stem
+    new_name = upload_title(uploaded.name)
     return fp, new_name, True
 
 
@@ -1787,12 +1934,17 @@ def pending_open_job_ids(
 def draft_tab_job_overlays(
     jobs: Iterable[Mapping[str, Any]],
     pending_open_ids: Iterable[str] | None = None,
+    *,
+    now: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Map draft tab id → in-flight job overlay for the mix-tabs strip.
 
     Used to paint a per-tab progress bar while separation runs in that slot.
     Succeeded ids in ``pending_open_ids`` stay busy at 100% until the mixer
     poll consumes them. A running or queued job on the same tab still wins.
+    When ``now`` is provided, running jobs use live ``running_progress_view``
+    progress so the tab strip stays in sync with the working card instead of
+    freezing at the stage-start value.
     """
     pending = {str(item) for item in (pending_open_ids or ()) if str(item or "").strip()}
     out: dict[str, dict[str, Any]] = {}
@@ -1811,6 +1963,12 @@ def draft_tab_job_overlays(
                 progress = float(job.get("progress") or 0.0)
             except (TypeError, ValueError):
                 progress = 0.0
+            if now is not None:
+                try:
+                    live = float(running_progress_view(dict(job), float(now))["percent"])
+                    progress = max(progress, live)
+                except Exception:
+                    pass
             progress = min(1.0, max(0.0, progress))
         elif opening:
             progress = 1.0
@@ -2205,6 +2363,25 @@ def open_new_draft_tab(
     return draft_id
 
 
+def unused_new_draft_tab(
+    session: MutableMapping[str, Any],
+    jobs: Iterable[Mapping[str, Any]],
+) -> str | None:
+    """The newest open New tab with no song in it and no job from it, or None.
+
+    Starting a job clears the tab's form, so an empty form alone is not enough.
+    """
+    save_active_draft_source(session)
+    sources = _draft_sources_map(session)
+    working = {str(job.get("origin_tab") or "") for job in jobs}
+    for tab in reversed(normalize_open_mix_tabs(session.get(OPEN_MIX_TABS_KEY), require_dir=False)):
+        if not is_new_draft_tab(tab) or tab in working:
+            continue
+        if not _live_upload_has_source(sources.get(tab) or {}):
+            return tab
+    return None
+
+
 def open_opened_audio_tab(
     session: MutableMapping[str, Any],
     staged_path: str | Path,
@@ -2501,6 +2678,7 @@ def session_mixer_artifacts_ok(session: MutableMapping[str, Any], *, wav_exists)
 
 
 UI_MODE_KEY = "ui_mode"
+DEBUG_TELEMETRY_UI_KEY = "debug_stem_telemetry_enabled"
 UI_MODES: tuple[str, ...] = ("Lite", "Pro")
 DEFAULT_UI_MODE = "Lite"
 
@@ -2547,6 +2725,8 @@ PERSISTED_SETTING_KEYS: tuple[str, ...] = (
     "isolate_guitar_ensemble",
     "isolate_htdemucs_ft",
     "isolate_lead_rhythm",
+    ISOLATE_LEAD_GUITAR_KEY,
+    ISOLATE_RHYTHM_GUITAR_KEY,
     "isolate_options_expanded",
     "isolate_vocals_instrumental_only",
     "isolate_guitar_track",
@@ -2679,6 +2859,7 @@ LEAD_RHYTHM_TOGGLE_HELP = (
     "guess and the mixer has a Swap button. Only a single guitar part stays one "
     "Guitar track, and the mixer says why."
     " Two guitars playing together in the center stay one Guitar track."
+    " A centered recording can still split when a higher line sits over the chords."
     " A high-versus-low cut is not labeled Lead and Rhythm."
 )
 
@@ -2744,6 +2925,9 @@ def guitar_split_notice(diag: Mapping[str, Any] | None) -> dict[str, Any] | None
     text = str(diag.get("user_message") or "") or user_message_for(
         code, method=method, features=diag.get("features") or {}
     )
+    # How it was split is for the diagnostics file; a musician only needs the result.
+    text = re.sub(r" \(by [^)]*\)", "", text)
+    text = re.sub(r"^(Split into Lead and Rhythm) by [^.]*\.", r"\1.", text)
     split = code in ("split", "split_low_confidence", "split_labels_unsure")
     low = code in ("split_low_confidence", "split_labels_unsure")
     level = "warning" if low else ("success" if split else "info")
@@ -2877,6 +3061,9 @@ def isolate_ui_state_payload(session: MutableMapping[str, Any]) -> dict[str, Any
         "open_mix_tabs": open_tabs,
         "mode": resolve_ui_mode(session.get(UI_MODE_KEY)),
         "settings": persisted_settings_payload(session),
+        "dismissed_job_ids": [
+            str(j) for j in (session.get(DISMISSED_JOB_IDS_KEY) or [])
+        ][-DISMISSED_JOB_IDS_KEEP:],
     }
 
 
@@ -2888,7 +3075,8 @@ def apply_stored_isolate_ui_state(
     if not stored:
         return
     shell = stored.get("shell_view")
-    if session.get(SHELL_VIEW_KEY) not in SHELL_VIEWS:
+    starting = session.get(SHELL_VIEW_KEY) not in SHELL_VIEWS
+    if starting:
         if shell in SHELL_VIEWS:
             session[SHELL_VIEW_KEY] = shell
         else:
@@ -2914,10 +3102,22 @@ def apply_stored_isolate_ui_state(
         session[OPEN_MIX_TABS_KEY] = normalize_open_mix_tabs(
             stored.get("open_mix_tabs"), require_dir=False
         )
-    if SHELL_TAB_KEY not in session and stored.get("shell_tab"):
-        session[SHELL_TAB_KEY] = str(stored["shell_tab"])
+    # Only at session start: opening a song clears the selected New tab, and
+    # putting it back labelled that tab with the song's name.
+    stored_tab = str(stored.get("shell_tab") or "")
+    on_mix = session.get(SHELL_VIEW_KEY) == "mix"
+    if (
+        starting
+        and SHELL_TAB_KEY not in session
+        and stored_tab
+        and not (on_mix and is_new_draft_tab(stored_tab))
+    ):
+        session[SHELL_TAB_KEY] = stored_tab
     if UI_MODE_KEY not in session and stored.get("mode"):
         session[UI_MODE_KEY] = resolve_ui_mode(stored["mode"])
+    dismissed = stored.get("dismissed_job_ids")
+    if DISMISSED_JOB_IDS_KEY not in session and isinstance(dismissed, list):
+        session[DISMISSED_JOB_IDS_KEY] = [str(j) for j in dismissed][-DISMISSED_JOB_IDS_KEEP:]
     apply_persisted_settings(session, stored.get("settings"))
 
 
@@ -2942,6 +3142,9 @@ def write_isolate_ui_state(path: Path, payload: dict[str, Any]) -> None:
 # How long a failure keeps the top strip before it becomes Queue-only history.
 FAILED_JOB_STRIP_TTL_SEC = 15 * 60.0
 DISMISSED_JOB_IDS_KEY = "isolate_dismissed_job_ids"
+# Saved with the UI state so a dismissed failure stays gone after a relaunch.
+# A failure leaves the strip on its own after the TTL, so a short list is enough.
+DISMISSED_JOB_IDS_KEEP = 20
 
 
 def should_show_failed_job(
@@ -2972,11 +3175,11 @@ def should_show_failed_job(
 
 
 def dismiss_failed_job(session: MutableMapping[str, Any], job_id: str) -> None:
-    """Hide one failed job from the strip for the rest of this session."""
+    """Hide one failed job from the strip. Saved with the UI state."""
     current = [str(j) for j in (session.get(DISMISSED_JOB_IDS_KEY) or [])]
     if job_id and job_id not in current:
         current.append(str(job_id))
-    session[DISMISSED_JOB_IDS_KEY] = current
+    session[DISMISSED_JOB_IDS_KEY] = current[-DISMISSED_JOB_IDS_KEEP:]
 
 
 def load_ui_mode(session: MutableMapping[str, Any], path: Path) -> str:
@@ -2994,6 +3197,32 @@ def write_ui_mode(path: Path, mode: str) -> None:
     """
     payload = read_isolate_ui_state(path)
     payload["mode"] = resolve_ui_mode(mode)
+    write_isolate_ui_state(path, payload)
+
+
+def load_debug_telemetry_mode(session: MutableMapping[str, Any], path: Path) -> bool:
+    """Resolve Debug mode for this run, seeding session from disk/env and syncing env."""
+    from audio_to_tab.debug_telemetry import DEBUG_TELEMETRY_ENV, is_stem_telemetry_enabled
+
+    if DEBUG_TELEMETRY_UI_KEY not in session:
+        stored = read_isolate_ui_state(path).get("debug_stem_telemetry")
+        if isinstance(stored, bool):
+            session[DEBUG_TELEMETRY_UI_KEY] = stored
+        else:
+            session[DEBUG_TELEMETRY_UI_KEY] = is_stem_telemetry_enabled()
+    enabled = bool(session.get(DEBUG_TELEMETRY_UI_KEY, False))
+    os.environ[DEBUG_TELEMETRY_ENV] = "1" if enabled else "0"
+    return enabled
+
+
+def write_debug_telemetry_mode(path: Path, enabled: bool) -> None:
+    """Persist Debug mode into isolate UI state and sync ``DEBUG_STEM_TELEMETRY``."""
+    from audio_to_tab.debug_telemetry import DEBUG_TELEMETRY_ENV
+
+    flag = bool(enabled)
+    os.environ[DEBUG_TELEMETRY_ENV] = "1" if flag else "0"
+    payload = read_isolate_ui_state(path)
+    payload["debug_stem_telemetry"] = flag
     write_isolate_ui_state(path, payload)
 
 
@@ -3310,10 +3539,14 @@ def infer_source_kind(
 
 
 def format_source_title(title: str | None, kind: str) -> str:
-    """Queue / Listening-to label, e.g. ``YouTube · Party Wadokoni_``."""
+    """Queue / Listening-to label, e.g. ``YouTube · Party Wadokoni_``.
+
+    A file is just its name: "File · My Song" put a word before every title.
+    """
     name = (title or "tracks").strip() or "tracks"
-    label = "YouTube" if infer_source_kind(source_kind=kind) == SOURCE_KIND_YOUTUBE else "File"
-    return f"{label} · {name}"
+    if infer_source_kind(source_kind=kind) == SOURCE_KIND_YOUTUBE:
+        return f"YouTube · {name}"
+    return name
 
 
 def format_source_caption(
@@ -3355,10 +3588,31 @@ def write_stored_user_id(path: Path, user_id: str) -> None:
         pass
 
 
+def _owner_of_newest_song(runs_dir: Path) -> str | None:
+    """Who made the newest song here, for when the id file is lost.
+
+    The library lists one owner's songs, so a new id hides every older song as
+    soon as one is made under it.
+    """
+    newest: tuple[float, str] | None = None
+    for meta_path in runs_dir.glob("*/meta.json"):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            found = (float(meta.get("created_at") or 0.0), str(meta.get("owner") or ""))
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if found[1] and (newest is None or found > newest):
+            newest = found
+    return newest[1] if newest else None
+
+
 def load_persist_isolate_user_id(session: MutableMapping[str, Any], path: Path) -> str:
     """Session UUID, persisted to a local file (never a blocking browser component)."""
     stored = read_stored_user_id(path)
-    user_id = resolve_isolate_user_id(session, stored)
+    known = stored
+    if not known and not session.get("isolate_user_id"):
+        known = _owner_of_newest_song(path.parent)
+    user_id = resolve_isolate_user_id(session, known)
     if stored != user_id:
         write_stored_user_id(path, user_id)
     return user_id
@@ -3703,9 +3957,55 @@ def user_progress_hint(stage: str, message: str = "") -> str | None:
     """Short user-facing caption for the status strip. Never the raw worker message."""
     if stage != "separate":
         return None
-    if "NVIDIA GPU" in (message or ""):
+    text = message or ""
+    if "NVIDIA GPU" in text:
         return "Separating tracks on NVIDIA GPU"
+    if "Apple GPU" in text or "Metal" in text:
+        return "Separating tracks on Apple GPU (Metal)"
     return "Separating tracks. CPU may be slow"
+
+
+def _running_activity_note(
+    stage: str,
+    *,
+    stage_phase: str | None,
+    chunks_done: int | None,
+    chunks_total: int | None,
+    audio_duration_sec: float | None,
+    elapsed_in: float,
+) -> str:
+    """Plain, reassuring live activity note (never raw worker stderr/paths)."""
+    long_song = audio_duration_sec is not None and audio_duration_sec >= 180.0
+    if stage == "ingest":
+        return "Preparing audio file — working normally"
+    if stage == "separate":
+        if chunks_done is not None and chunks_total is not None and chunks_total > 0 and chunks_done > 0:
+            prefix = ""
+            if stage_phase == "pass1":
+                prefix = "pass 1 of 2 · "
+            elif stage_phase == "pass2":
+                prefix = "pass 2 of 2 · "
+            return f"Working normally · {prefix}chunk {chunks_done} of {chunks_total}"
+        if stage_phase == "saving":
+            return "Saving separated tracks…"
+        if stage_phase == "loading" or elapsed_in >= 2.0:
+            if long_song:
+                return "Loading separation model — larger songs take a moment to start"
+            return "Loading separation model — working normally"
+        return "Starting separation — working normally"
+    if stage == "guitar_refine":
+        if chunks_done is not None and chunks_total is not None and chunks_total > 0 and chunks_done > 0:
+            return f"Working normally · refining guitar chunk {chunks_done} of {chunks_total}"
+        return "Refining guitar stem — working normally"
+    if stage in ("collect", "bass_bleed", "presence"):
+        return "Finishing separated tracks…"
+    if stage == "analysis":
+        return "Analysing key, tempo, chords and sections…"
+    if stage == "tab":
+        return "Generating guitar tab…"
+    if stage == "done":
+        return "Opening mixer…"
+    return "Working normally"
 
 
 def format_progress_label(
@@ -3808,21 +4108,83 @@ def running_progress_view(status: dict[str, Any], now: float) -> dict[str, Any]:
         total_est = float(status["job_estimate_sec"]) if status.get("job_estimate_sec") is not None else None
     except (TypeError, ValueError):
         total_est = None
+    try:
+        audio_dur = (
+            float(status["audio_duration_sec"])
+            if status.get("audio_duration_sec") is not None
+            else None
+        )
+    except (TypeError, ValueError):
+        audio_dur = None
     confidence = str(status.get("estimate_confidence") or "low")
     elapsed_in = max(0.0, now - stage_started)
     stage_est = estimated_stage_seconds(stage, stages, total_est)
-    intra, intra_estimated = intra_stage_fraction(elapsed_in, stage_est)
+
+    measured = False
+    raw_stage_prog = status.get("stage_progress")
+    intra = 0.0
+    intra_estimated = False
+    if raw_stage_prog is not None:
+        try:
+            sp = float(raw_stage_prog)
+            if sp > 0.0:
+                intra = min(1.0, max(0.0, sp))
+                intra_estimated = False
+                measured = True
+        except (TypeError, ValueError):
+            pass
+    if not measured:
+        intra, intra_estimated = intra_stage_fraction(elapsed_in, stage_est)
+
+    chunks_done: int | None = None
+    chunks_total: int | None = None
+    try:
+        if status.get("stage_units_done") is not None:
+            chunks_done = int(status["stage_units_done"])
+        if status.get("stage_units_total") is not None:
+            chunks_total = int(status["stage_units_total"])
+    except (TypeError, ValueError):
+        chunks_done, chunks_total = None, None
+    stage_phase = str(status.get("stage_phase") or "").strip() or None
+
     percent = stage_progress_percent(stage, stages=stages, intra=intra)
     elapsed = max(0.0, now - started_at)
-    remaining, rem_conf = estimate_remaining_seconds(
-        elapsed_sec=elapsed,
-        percent=percent,
-        total_estimate=total_est,
-        confidence=confidence,
-    )
+
+    if measured and intra >= 0.02:
+        chunk_start = float(status.get("chunks_started_at") or stage_started)
+        chunk_elapsed = max(0.5, now - chunk_start)
+        stage_total_obs = chunk_elapsed / intra
+        stage_left = max(0.0, stage_total_obs - chunk_elapsed)
+        active = resolve_active_stage(stage, stages)
+        cur_w = STAGE_WEIGHTS.get(active, 0.0)
+        idx = stages.index(active) if active in stages else len(stages) - 1
+        rem_w = sum(STAGE_WEIGHTS.get(stages[i], 0.0) for i in range(idx + 1, len(stages)))
+        post_left = (stage_total_obs * (rem_w / cur_w)) if cur_w > 0 else 0.0
+        remaining: float | None = max(0.0, stage_left + post_left)
+        rem_conf = "high" if ((chunks_done or 0) >= 2 or intra >= 0.08) else "low"
+    else:
+        remaining, rem_conf = estimate_remaining_seconds(
+            elapsed_sec=elapsed,
+            percent=percent,
+            total_estimate=total_est,
+            confidence=confidence,
+        )
+
     human = STAGE_CHECKLIST_LABELS.get(stage, "Separate tracks")
-    label = format_progress_label(percent, human, estimated=intra_estimated and confidence == "low")
+    label = format_progress_label(
+        percent,
+        human,
+        estimated=(not measured) and intra_estimated and confidence == "low",
+    )
     items = checklist_items(stages, stage)
+    activity_note = _running_activity_note(
+        stage,
+        stage_phase=stage_phase,
+        chunks_done=chunks_done,
+        chunks_total=chunks_total,
+        audio_duration_sec=audio_dur,
+        elapsed_in=elapsed_in,
+    )
     return {
         "percent": percent,
         "label": label,
@@ -3830,6 +4192,11 @@ def running_progress_view(status: dict[str, Any], now: float) -> dict[str, Any]:
         "checklist_md": format_checklist_markdown(items),
         "hint": user_progress_hint(stage, message),
         "estimated": intra_estimated,
+        "measured": measured,
+        "chunks_done": chunks_done,
+        "chunks_total": chunks_total,
+        "stage_phase": stage_phase,
+        "activity_note": activity_note,
     }
 
 
@@ -3927,6 +4294,15 @@ def clamp_pan(value: object) -> int:
     if number != number or number in (float("inf"), float("-inf")):
         return 0
     return max(MIXER_PAN_MIN, min(MIXER_PAN_MAX, int(round(number))))
+
+
+def mixer_decode_cache_mb(ram_gb: float | None) -> int:
+    """Memory the mixer may keep decoded stems in across remounts (~0.5 GB per
+    4-min song). None below 12 GB: an isolate job needs that room more than a
+    faster mix switch does."""
+    if ram_gb is None or ram_gb < 12:
+        return 0
+    return 2048 if ram_gb >= 32 else 1280
 
 
 def mixer_component_key(key_source: str) -> str:
@@ -4039,14 +4415,18 @@ def load_theme_state(session: MutableMapping[str, Any]) -> None:
 def save_theme_state(session: MutableMapping[str, Any]) -> None:
     """Persist theme to config file."""
     config_path = _theme_config_path()
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
     import json
     config = {
         "preset": session.get(THEME_PRESET_KEY, DEFAULT_THEME_PRESET),
         "mode": session.get(THEME_MODE_KEY, DEFAULT_THEME_MODE),
         "custom_tokens": session.get(THEME_CUSTOM_TOKENS_KEY, {}),
     }
-    config_path.write_text(json.dumps(config), encoding="utf-8")
+    # The theme still applies to this session; startup must not fail over it.
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _os_theme_mode() -> str:
@@ -4100,7 +4480,7 @@ def _resolved_theme_tokens(session: Mapping[str, Any]) -> dict[str, str]:
     preset = next((p for p in THEME_PRESETS if p.id == preset_id), THEME_PRESETS[0])
     if preset.accent_id == "tyrian":
         base = TYRIAN_BASE_LIGHT if mode == "light" else TYRIAN_BASE_DARK
-        return {**base, **ACCENT_TOKENS["tyrian"]}
+        return {**base, **ACCENT_TOKENS["tyrian"], **SIGNAL_TOKENS}
     base = BASE_TOKENS_DARK if mode == "dark" else BASE_TOKENS_LIGHT
     accent = ACCENT_TOKENS.get(preset.accent_id, {})
     if preset.accent_id == "custom":
@@ -4112,6 +4492,38 @@ def _resolved_theme_tokens(session: Mapping[str, Any]) -> dict[str, str]:
         }
         accent.update({k: v for k, v in custom.items() if not k.startswith("--custom-")})
     return {**base, **accent, **SIGNAL_TOKENS}
+
+
+def native_theme_options(session: MutableMapping[str, Any]) -> dict[str, str]:
+    """Streamlit's own ``[theme]`` options for the chosen mode."""
+    tokens = _resolved_theme_tokens(session)
+    return {
+        "base": get_effective_theme_mode(session),
+        "primaryColor": tokens.get("--color-accent-primary", TYRIAN_BASE_DARK["--color-link"]),
+        "backgroundColor": tokens["--color-bg-deepest"],
+        "secondaryBackgroundColor": tokens["--color-bg-raised"],
+        "textColor": tokens["--color-text-primary"],
+        "codeTextColor": tokens["--color-text-secondary"],
+        "codeBackgroundColor": tokens.get("--color-bg-inset", tokens["--color-bg-highlight"]),
+        "linkColor": tokens.get("--color-link", tokens["--color-text-primary"]),
+    }
+
+
+def apply_native_theme(session: MutableMapping[str, Any]) -> bool:
+    """Point Streamlit's widgets at the chosen mode. True when the page must rerun.
+
+    Streamlit sends its theme at the start of each run, and config.toml can only
+    hold one, so without this every widget and the mixer stayed dark in Light mode.
+    """
+    from streamlit import config
+
+    changed = False
+    for name, value in native_theme_options(session).items():
+        key = f"theme.{name}"
+        if str(config.get_option(key) or "").casefold() != value.casefold():
+            config.set_option(key, value)
+            changed = True
+    return changed
 
 
 _THEME_SHELL_CSS = """
@@ -4129,12 +4541,18 @@ _THEME_SHELL_CSS = """
 [data-testid="stMain"],
 [data-testid="stMainBlockContainer"],
 [data-testid="stBottom"],
-[data-testid="stSidebar"],
-[data-testid="stSidebarContent"],
 [data-testid="stHeader"],
 [data-testid="stToolbar"] {
   background-color: var(--color-bg-deepest) !important;
   color: var(--color-text-primary) !important;
+}
+[data-testid="stSidebar"],
+[data-testid="stSidebarContent"] {
+  background-color: var(--color-bg-sidebar, var(--color-bg-deepest)) !important;
+  color: var(--color-text-primary) !important;
+}
+[data-testid="stSidebar"] {
+  border-right: 1px solid var(--color-border-subtle) !important;
 }
 .stApp a {
   color: var(--color-link);
@@ -4144,12 +4562,14 @@ _THEME_SHELL_CSS = """
   background-color: transparent !important;
 }
 [data-testid="stSidebarNavLink"][aria-current="page"] {
-  background-color: var(--color-bg-highlight) !important;
+  background-color: var(--color-bg-raised) !important;
   color: var(--color-text-primary) !important;
 }
-[data-testid="stMainMenuPopover"] {
-  background-color: var(--color-bg-deepest) !important;
+[data-testid="stMainMenuPopover"],
+[data-testid="stPopoverBody"] {
+  background-color: var(--color-bg-raised) !important;
   color: var(--color-text-primary) !important;
+  border: 1px solid var(--color-border-subtle) !important;
 }
 [data-testid^="stMainMenuItem-"] {
   color: var(--color-text-primary) !important;
@@ -4187,7 +4607,7 @@ _THEME_SHELL_CSS = """
 [data-testid="stTextInput"] input,
 [data-testid="stTextArea"] textarea,
 [data-testid="stNumberInput"] input {
-  background-color: var(--color-bg-raised) !important;
+  background-color: var(--color-bg-inset, var(--color-bg-raised)) !important;
   color: var(--color-text-primary) !important;
 }
 button[kind="secondary"],
@@ -4199,14 +4619,14 @@ button[kind="secondary"],
 button[kind="primary"],
 [data-testid="stBaseButton-primary"] {
   background-color: var(--color-accent-primary) !important;
-  color: """ + TYRIAN_BLUE + """ !important;
+  color: """ + ON_ACCENT + """ !important;
   border-color: var(--color-accent-primary-hover) !important;
 }
 button[kind="primary"] [data-testid="stMarkdownContainer"],
 button[kind="primary"] [data-testid="stMarkdownContainer"] p,
 [data-testid="stBaseButton-primary"] [data-testid="stMarkdownContainer"],
 [data-testid="stBaseButton-primary"] [data-testid="stMarkdownContainer"] p {
-  color: """ + TYRIAN_BLUE + """ !important;
+  color: """ + ON_ACCENT + """ !important;
 }
 button[kind="primary"]:disabled,
 [data-testid="stBaseButton-primary"]:disabled {

@@ -462,3 +462,19 @@ def test_production_allows_require_auth_false_only_with_demo_mode():
     )
     assert ok.demo_mode is True
     assert ok.require_auth is False
+
+
+def test_job_event_and_response_carry_live_percent():
+    from backend.contracts import JobEvent, JobResponse, JobStatus
+
+    resp = JobResponse(id="j1", status=JobStatus.running, stage="separate", percent=0.45)
+    ev = JobEvent(
+        job_id="j1",
+        stage="separate",
+        message="Working normally · chunk 9 of 20",
+        status=JobStatus.running,
+        percent=0.45,
+    )
+    assert resp.percent == pytest.approx(0.45)
+    assert ev.percent == pytest.approx(0.45)
+

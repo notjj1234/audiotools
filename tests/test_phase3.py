@@ -18,14 +18,11 @@ from audio_to_tab.phase3 import (
     add_midi_note,
     add_note,
     auto_mix_volumes,
-    create_share,
     delete_midi_note,
     export_setlist,
     generation_result,
     import_setlist,
-    load_session,
     name_voice,
-    open_share,
     peak_master,
     remember_library_folder,
     remove_clip,
@@ -33,7 +30,6 @@ from audio_to_tab.phase3 import (
     restore_project,
     save_custom_voice,
     save_prompt,
-    save_session,
     set_bus,
     set_chosen_take,
     set_clip_automation,
@@ -108,26 +104,6 @@ def test_one_project_undo(tmp_path: Path):
     project.write_text('{"title":"second"}', encoding="utf-8")
     assert restore_project(tmp_path) is True
     assert json.loads(project.read_text(encoding="utf-8"))["title"] == "first"
-
-
-def test_share_token_opens_the_run_without_putting_the_path_in_the_token(tmp_path: Path):
-    run = tmp_path / "run-a"
-    run.mkdir()
-    token = create_share(run)
-    assert "/" not in token
-    assert str(run) not in token
-    assert open_share(tmp_path, token) == run
-    assert open_share(tmp_path, "missing") is None
-
-
-def test_session_code_loads_the_saved_mix(tmp_path: Path):
-    run = tmp_path / "run"
-    run.mkdir()
-    (run / "project.json").write_text('{"mixer":{"volumesDb":{"vocals":-2}}}', encoding="utf-8")
-    code = save_session(run)
-    loaded = load_session(tmp_path, code)
-    assert loaded is not None
-    assert loaded["mixer"]["volumesDb"]["vocals"] == -2
 
 
 def test_notes_comments_and_setlist_exchange():
@@ -257,7 +233,8 @@ def test_plugin_route_lists_stem_names_only():
 
 def test_player_sources_have_the_local_controls():
     mixer = Path("ui/stem_mixer_component/frontend/src/main.ts").read_text(encoding="utf-8")
-    assert 'class="primary live-play"' in mixer
+    mini = Path("ui/stem_mixer_component/frontend/src/miniPlayer.ts").read_text(encoding="utf-8")
+    assert "primary live-play" in mini
     assert 'type = "lowshelf"' in mixer
     assert 'type = "highshelf"' in mixer
     assert "setStemTrims" in mixer

@@ -71,6 +71,7 @@ def home_library(
         strings=dict(props.get("strings") or {}),
         loading=bool(props.get("loading")),
         flash=props.get("flash"),
+        themeVars=dict(props.get("themeVars") or {}),
         key=key,
         default=None,
     )

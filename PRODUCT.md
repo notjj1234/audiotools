@@ -30,7 +30,7 @@ A free, local, private alternative to Moises-style apps. Audio never leaves the 
 
 ## Brand Commitments
 - Name: **Audio Tools**.
-- The owner's chosen palette and font are binding: navy `#192542`, card `#2A4467`, amber `#F6AD49`, and Satoshi.
+- Visual system: Apple Studio Dark neutral surfaces (`#1C1C1E` ground, `#161618` sidebar, `#262629` raised controls, `#131315` inset wells) with surgical studio amber (`#F6AD49`) strictly for the primary CTA, playhead/progress, links, and focus rings; macOS Sequoia Light (`#F5F5F7` ground, `#FFFFFF` cards, `#1D1D1F` ink). Typography uses SF Pro on macOS with bundled Satoshi fallback.
 - Do not copy Moises artwork, font files or markup.
 
 ## Evidence on Hand

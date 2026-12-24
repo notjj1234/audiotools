@@ -374,3 +374,101 @@ def test_home_relative_age_and_search_and_real_destinations() -> None:
     assert 'youtube_audio.py' in app
     assert 'tab_pdf.py' in app
     assert "open_saved_run" in page
+
+@pytest.mark.parametrize(
+    ("typed", "searched", "error"),
+    [
+        ("Nirvana Smells Like Teen Spirit", "Nirvana Smells Like Teen Spirit", False),
+        ("https://example.com/song.mp3", None, True),
+    ],
+)
+def test_a_song_name_in_the_link_box_searches_for_it(monkeypatch, typed, searched, error):
+    """Typing a song there only said "Only YouTube URLs are allowed"."""
+    from streamlit.testing.v1 import AppTest
+
+    from ui.pages import youtube_audio
+
+    asked: list[str] = []
+    monkeypatch.setattr(youtube_audio, "_youtube_search_dialog", lambda: None)
+    monkeypatch.setattr(youtube_audio, "_run_search", lambda query, *, page: asked.append(query))
+
+    def app():
+        from ui.pages import youtube_audio
+
+        youtube_audio.main()
+
+    at = AppTest.from_function(app).run()
+    at.text_input(key=youtube_audio.YT_AUDIO_URL_KEY).input(typed).run()
+    assert not at.exception
+    assert bool(at.error) is error
+    if searched:
+        assert asked == [searched]
+        assert at.session_state[youtube_audio.YT_AUDIO_SEARCH_OPEN_KEY] is True
+        assert at.session_state[youtube_audio.YT_AUDIO_SEARCH_QUERY_KEY] == searched
+        assert at.text_input(key=youtube_audio.YT_AUDIO_URL_KEY).value == ""
+    else:
+        assert asked == []
+
+
+@pytest.mark.parametrize("pro", [False, True])
+def test_library_folders_are_a_pro_setting(monkeypatch, pro):
+    """They only hold Song studio saves, and Song studio is a Pro tool."""
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("SETTINGS_TEST_PRO", "1" if pro else "")
+
+    def app():
+        import os
+
+        import streamlit as st
+
+        from ui.isolate_state import UI_MODE_KEY
+        from ui.pages import settings
+
+        st.session_state[UI_MODE_KEY] = "Pro" if os.environ["SETTINGS_TEST_PRO"] else "Lite"
+        settings.main()
+
+    at = AppTest.from_function(app).run()
+    assert not at.exception
+    headings = [h.value for h in at.subheader]
+    assert ("Folders" in headings) is pro
+    assert "Storage" in headings and "Appearance" in headings
+
+
+def test_youtube_search_locks_every_button_while_one_downloads(monkeypatch):
+    """The picked Use button jumped up, and the rest stayed clickable mid-download."""
+    from streamlit.testing.v1 import AppTest
+
+    from ui.pages import youtube_audio
+
+    class _Stop(Exception):
+        pass
+
+    def fake_download(url, *, title):
+        raise _Stop
+
+    monkeypatch.setattr(youtube_audio, "_download_wav", fake_download)
+
+    def app():
+        import streamlit as st
+
+        from ui.pages import youtube_audio as page
+
+        hits = [
+            {"video_id": f"v{n}", "title": f"Song {n}", "url": f"https://www.youtube.com/watch?v=v{n}"}
+            for n in range(3)
+        ]
+        st.session_state[page.YT_AUDIO_SEARCH_OPEN_KEY] = True
+        st.session_state[page.YT_AUDIO_SEARCH_HITS_KEY] = hits
+        st.session_state[page.YT_AUDIO_PICK_PENDING_KEY] = {
+            "url": hits[1]["url"],
+            "title": "Song 1",
+        }
+        page.main()
+
+    at = AppTest.from_function(app).run()
+    # The download starts only after the whole dialog has been drawn.
+    assert at.exception
+    uses = [b for b in at.button if b.label == "Use"]
+    assert len(uses) == 3 and all(b.disabled for b in uses)
+    assert any('Downloading "Song 1"' in c.value for c in at.caption)

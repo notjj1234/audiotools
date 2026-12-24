@@ -4,13 +4,58 @@ from __future__ import annotations
 
 import hashlib
 import mimetypes
+import os
 import shutil
 import subprocess
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from audio_to_tab.subprocess_util import subprocess_run_kwargs
 
 PREVIEW_SAMPLE_RATE = 44100
+
+# Streamlit's add() reads and copies the whole file on every call, and each full
+# rerun registers every stem twice (playback + download): ~0.11 s per rerun for one
+# song. Inside register_mixer_media each stem is read once; with keep_bytes the
+# latest stems stay for the next rerun (Streamlit holds the same bytes object while
+# they are on screen, so that costs no second copy).
+_held_bytes: dict[str, tuple[tuple[int, int], bytes]] = {}
+_held_lock = threading.Lock()
+_reuse = threading.local()
+
+
+def _read_file(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _reused_bytes(resolved: str) -> bytes:
+    st = os.stat(resolved)
+    stamp = (st.st_mtime_ns, st.st_size)
+    with _held_lock:
+        hit = _held_bytes.get(resolved)
+    if hit is not None and hit[0] == stamp:
+        data = hit[1]
+    else:
+        data = _read_file(resolved)
+        with _held_lock:
+            _held_bytes[resolved] = (stamp, data)
+    _reuse.used.add(resolved)
+    return data
+
+
+@contextmanager
+def _reusing_reads(*, keep: bool) -> Iterator[None]:
+    _reuse.used = set()
+    try:
+        yield
+    finally:
+        used, _reuse.used = _reuse.used, None
+        with _held_lock:
+            for path in [p for p in _held_bytes if not keep or p not in used]:
+                del _held_bytes[path]
 
 
 def cleanup_mix_artifacts(run_dir: Path) -> None:
@@ -55,8 +100,10 @@ def media_url_for_file(path: Path, *, coordinates: str) -> str:
     runtime = get_instance()
     if runtime is None:
         raise RuntimeError("Streamlit runtime is not available")
+    resolved = str(path.resolve())
+    reusing = getattr(_reuse, "used", None) is not None
     return runtime.media_file_mgr.add(
-        str(path.resolve()),
+        _reused_bytes(resolved) if reusing else resolved,
         media_mimetype_for_path(path),
         coordinates,
         file_name=path.name,
@@ -104,18 +151,24 @@ def stems_changed_since(
     }
 
 
-def register_mixer_media(stem_paths: dict[str, Path]) -> tuple[dict[str, str], dict[str, str]]:
+def register_mixer_media(
+    stem_paths: dict[str, Path], *, keep_bytes: bool = False
+) -> tuple[dict[str, str], dict[str, str]]:
     """Register playback + download stem URLs during the full page run.
 
     Registration must happen outside the ``@st.fragment``: fragment-scoped media
     registrations can be GC'd on a later full/fragment rerun, which makes stems
     intermittently fail to load in the mixer. Returning the URLs lets callers
     pass them into the fragment.
+
+    Each stem file is read once for both sets; ``keep_bytes`` keeps these stems'
+    bytes for the next rerun (and drops any others).
     """
-    return (
-        stem_media_urls(stem_paths),
-        stem_media_urls(stem_paths, coord_prefix="isolate.download"),
-    )
+    with _reusing_reads(keep=keep_bytes):
+        return (
+            stem_media_urls(stem_paths),
+            stem_media_urls(stem_paths, coord_prefix="isolate.download"),
+        )
 
 
 def region_preview_cache_key(

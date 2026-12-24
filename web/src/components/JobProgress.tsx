@@ -40,16 +40,21 @@ export function JobProgress({
   const scale = fraction ?? (job.status === "succeeded" ? 1 : null);
   const percentLabel =
     fraction == null ? undefined : `${Math.round(fraction * 100)} percent`;
+  const pctText =
+    fraction == null ? null : `${Math.round(fraction * 100)}%`;
   return (
     <div className="progress reveal" aria-busy={!done || undefined}>
       <div className="progress-head">
         <div className="stage" aria-live="polite">
           {STATUS_LABELS[job.status] ?? job.status}
           {job.stage ? ` · ${humanizeStage(job.stage)}` : ""}
+          {pctText ? ` · ${pctText}` : ""}
         </div>
         <span className={`spinner${showSpinner ? " is-on" : ""}`} aria-hidden="true" />
       </div>
-      <p className="progress-message">{job.message || "\u00a0"}</p>
+      <p className="progress-message">
+        {job.message || (!done ? "Working normally…" : "\u00a0")}
+      </p>
       <div
         className="progress-track"
         role="progressbar"

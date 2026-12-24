@@ -12,32 +12,33 @@
    ═══════════════════════════════════════════════════════════════ */
 :root {
   /* Base layers — set by parent */
-  --bg:            var(--color-bg-deep, #141a14);
+  --bg:            var(--color-bg-deep, transparent);
   /* Buttons used these two with no definition and fell back to the browser's
      white button (I-633). */
-  --bg-raised:     var(--color-bg-raised, #1e271e);
-  --bg-highlight:  var(--color-bg-highlight, #26312a);
-  --bg-inset:      var(--color-bg-inset, var(--color-waveform-bg, #0f150f));
-  --text:          var(--color-text-primary, #e8efe6);
-  --muted:         var(--color-text-secondary, #9aa0a6);
-  --muted-deep:    var(--color-text-muted, #5f6368);
+  --bg-raised:     var(--color-bg-raised, #262629);
+  --bg-highlight:  var(--color-bg-highlight, #323236);
+  --bg-inset:      var(--color-bg-inset, var(--color-waveform-bg, #131315));
+  --text:          var(--color-text-primary, #f5f5f7);
+  --muted:         var(--color-text-secondary, #c7c7cc);
+  --muted-deep:    var(--color-text-muted, #98989d);
   
   /* Accents — set by parent via [data-accent] */
-  --primary:       var(--color-accent-primary, #2f6b4f);
-  --primary-hover: var(--color-accent-primary-hover, #255840);
-  --secondary:     var(--color-accent-secondary, #d4c4a8);
-  --secondary-hover: var(--color-accent-secondary-hover, #c4b498);
-  --tertiary:      var(--color-accent-tertiary, #1e4533);
+  --primary:       var(--color-accent-primary, #f6ad49);
+  --primary-hover: var(--color-accent-primary-hover, #ffba5c);
+  --on-accent:     var(--color-on-accent, #141416);
+  --secondary:     var(--color-accent-secondary, #f6ad49);
+  --secondary-hover: var(--color-accent-secondary-hover, #ffba5c);
+  --tertiary:      var(--color-accent-tertiary, #1c1c1e);
   
   /* Semantic */
-  --danger:        var(--color-danger, #e85d5d);
-  --border:        var(--color-border-subtle, rgba(232, 239, 230, 0.08));
+  --danger:        var(--color-danger, #ff453a);
+  --border:        var(--color-border-subtle, rgba(255, 255, 255, 0.09));
   --border-focus:  var(--color-border-focus, var(--color-accent-primary));
   
   /* Waveforms */
   --waveform-fill:      var(--color-waveform-fill, var(--color-accent-primary));
   --waveform-progress:  var(--color-waveform-progress, var(--color-accent-secondary));
-  --waveform-bg:        var(--color-waveform-bg, #0f150f);
+  --waveform-bg:        var(--color-waveform-bg, #131315);
   
   /* Signals (colorblind-safe) */
   --signal-low:    var(--color-signal-low, #4ecdc4);
@@ -45,9 +46,9 @@
   --signal-high:   var(--color-signal-high, #ff6b6b);
   
   /* Radius */
-  --radius: 4px;
-  --radius-sm: 2px;
-  --radius-lg: 8px;
+  --radius: 7px;
+  --radius-sm: 5px;
+  --radius-lg: 10px;
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -62,7 +63,7 @@ html, body {
   padding: 0;
   background: var(--bg);
   color: var(--text);
-  font-family: "Satoshi", system-ui, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Satoshi", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -105,9 +106,9 @@ button:active:not(:disabled), .btn:active:not(:disabled) {
 /* Primary — main actions */
 .btn-primary, button.primary {
   background: var(--primary);
-  color: #fff;
-  min-height: 40px;
-  padding: 0.6rem 1.1rem;
+  color: var(--on-accent);
+  min-height: 36px;
+  padding: 0.5rem 1rem;
 }
 .btn-primary:hover:not(:disabled), button.primary:hover:not(:disabled) {
   background: var(--primary-hover);

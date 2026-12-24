@@ -1,38 +1,40 @@
 """Desktop shell tokens for AUDIO_TOOLS_UI_V2.
 
-Original palette from .streamlit/config.toml: navy page, blue surfaces, amber
-accent. Do not import this from the mixer. Do not copy these values into theme
-presets.
+Apple Studio Dark neutral scale (#1C1C1E ground, #161618 sidebar, #262629
+raised surfaces, #F6AD49 surgical amber signal). Do not import this from the
+mixer. Do not copy these values into theme presets.
 """
 
 from __future__ import annotations
 
 import base64
 import os
+import re
 from pathlib import Path
 
-# .streamlit/config.toml backgroundColor and secondaryBackgroundColor.
-HOME_BG = "#192542"
-HOME_CARD = "#2A4467"
-# One step lighter than the card so a hover on a blue surface still reads.
-HOME_CARD_HOVER = "#35557C"
+# Apple Studio Dark neutral hierarchy + surgical amber signal.
+HOME_BG = "#1C1C1E"
+HOME_SIDEBAR = "#161618"
+HOME_CARD = "#262629"
+# One step lighter so hover and active neutral segments read crisply.
+HOME_CARD_HOVER = "#323236"
 HOME_WASH = HOME_CARD
 HOME_WASH_HOVER = HOME_CARD_HOVER
-HOME_TEXT = "#F4F7FB"
-HOME_TEXT_SECONDARY = "#D5DEEA"
-# 12px ages. 9.73:1 on #192542.
-HOME_TEXT_META = "#C5D0E0"
-# Interface label. 8.50:1 on #192542.
-HOME_TEXT_MUTED = "#B7C3D4"
-HOME_CHIP = "#C5D0E0"
+HOME_TEXT = "#F5F5F7"
+HOME_TEXT_SECONDARY = "#C7C7CC"
+# 12px ages & metadata. 5.91:1 on #1C1C1E.
+HOME_TEXT_META = "#98989D"
+# Interface label. 5.91:1 on #1C1C1E.
+HOME_TEXT_MUTED = "#98989D"
+HOME_CHIP = "#98989D"
 HOME_ACCENT = "#F6AD49"
 HOME_SELECTED = HOME_ACCENT
 HOME_ICON_ACCENT = HOME_ACCENT
-HOME_ICON = HOME_ACCENT
-# Quiet edge. Focus uses HOME_ACCENT.
-HOME_LINE = "#A8B8CC"
+HOME_ICON = "#C7C7CC"
+# Quiet hairline border. Focus uses HOME_ACCENT.
+HOME_LINE = "#636366"
 HOME_WORDMARK = HOME_TEXT
-HOME_ART = "#142033"
+HOME_ART = "#131315"
 
 HOME_TOKENS: dict[str, str] = {
     "bg": HOME_BG,
@@ -105,10 +107,6 @@ _ICON_SAVE = (
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>"
     "<path fill='%23000' d='M7 1h2v6.2h2.6L8 11.2 4.4 7.2H7zM2.5 12.2h11V15h-11z'/></svg>"
 )
-_ICON_DOC = (
-    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>"
-    "<path fill='%23000' d='M3.5 1.2h6.2L13.5 5v9.8h-10zM9.2 1.6V5.4h3.6z'/></svg>"
-)
 _ICON_GEAR = (
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>"
     "<path fill='%23000' fill-rule='evenodd' d='M7.1 0h1.8v2.1h-1.8zM7.1 13.9h1.8V16h-1.8z"
@@ -130,14 +128,67 @@ def lockup_html() -> str:
     )
 
 
-def home_flag_css() -> str:
+# Light mode: macOS Sequoia neutral light ground with high-contrast dark ink.
+_LIGHT_INK = "#1D1D1F"
+_LIGHT_INK_SECONDARY = "#3A3A3C"
+_LIGHT_INK_SOFT = "#636366"
+_LIGHT_GROUND = "#F5F5F7"
+_LIGHT_SIDEBAR = "#ECECEE"
+_LIGHT_LIFT = "#E5E5EA"
+_SHELL_LIGHT: dict[str, str] = {
+    HOME_BG: _LIGHT_GROUND,
+    HOME_SIDEBAR: _LIGHT_SIDEBAR,
+    HOME_CARD: "#FFFFFF",
+    HOME_CARD_HOVER: _LIGHT_LIFT,
+    HOME_TEXT: _LIGHT_INK,
+    HOME_TEXT_META: _LIGHT_INK_SOFT,
+    HOME_TEXT_MUTED: _LIGHT_INK_SOFT,
+    HOME_ART: "#E8E8ED",
+}
+_HOME_LIGHT_VARS: dict[str, str] = {
+    "--home-bg": _LIGHT_GROUND,
+    "--home-card": "#FFFFFF",
+    "--home-wash": "#FFFFFF",
+    "--home-wash-hover": _LIGHT_LIFT,
+    "--home-inset": "#E8E8ED",
+    "--home-text": _LIGHT_INK,
+    "--home-text-secondary": _LIGHT_INK_SECONDARY,
+    "--home-text-meta": _LIGHT_INK_SOFT,
+    "--home-chip": _LIGHT_INK_SOFT,
+    "--home-icon": "#48484A",
+    "--home-on-accent": "#141416",
+    "--home-line": "rgba(0, 0, 0, 0.12)",
+    "--home-art": "#E8E8ED",
+    "--home-track": "rgba(0, 0, 0, 0.10)",
+    "--home-rule": "rgba(0, 0, 0, 0.08)",
+    "color-scheme": "light",
+}
+
+
+def home_theme_vars(mode: str) -> dict[str, str]:
+    """Colours the Home iframe swaps in. Its own stylesheet is the dark set."""
+    return dict(_HOME_LIGHT_VARS) if mode == "light" else {}
+
+
+def home_flag_css(mode: str = "dark") -> str:
     """Shell chrome for every page, plus Home-only canvas rules."""
+    css = _shell_css()
+    if mode != "light":
+        return css
+    # One pass: chained replaces would collide on shared tokens.
+    return re.sub(
+        "|".join(map(re.escape, _SHELL_LIGHT)),
+        lambda match: _SHELL_LIGHT[match.group()],
+        css,
+    )
+
+
+def _shell_css() -> str:
     icons = (
         (1, _ICON_HOME),
         (2, _ICON_WAVE),
         (3, _ICON_SAVE),
-        (4, _ICON_DOC),
-        (5, _ICON_GEAR),
+        (4, _ICON_GEAR),
     )
     icon_rules = "\n".join(
         "  .stApp:has(.att-shell-v2) [data-testid='stSidebarNav'] li:nth-child("
@@ -253,47 +304,52 @@ def home_flag_css() -> str:
     width: 240px !important;
     min-width: 240px !important;
     max-width: 240px !important;
-    background: {HOME_BG} !important;
+    background: {HOME_SIDEBAR} !important;
     color: {HOME_TEXT} !important;
+    border-right: 1px solid var(--color-border-subtle, rgba(255, 255, 255, 0.08)) !important;
   }}
   .stApp:has(.att-shell-v2) [data-testid="stSidebar"][aria-expanded="false"] {{
     width: 0 !important;
     min-width: 0 !important;
     max-width: 0 !important;
     overflow: visible !important;
+    border-right: 0 !important;
   }}
   .att-home-lockup {{
     position: fixed;
-    top: 26px;
-    left: 24px;
-    width: 113px;
-    height: 32px;
+    top: 24px;
+    left: 20px;
+    width: auto;
+    height: 28px;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 9px;
     overflow: hidden;
     z-index: 6;
     color: {HOME_WORDMARK};
     text-decoration: none;
   }}
   .att-home-lockup .mark {{
-    width: 32px;
-    height: 32px;
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    overflow: hidden;
     display: flex;
     align-items: center;
     justify-content: center;
-    flex: 0 0 32px;
+    flex: 0 0 26px;
   }}
   .att-home-lockup img {{
-    width: 36px;
-    height: 36px;
+    width: 26px;
+    height: 26px;
     display: block;
+    border-radius: 6px;
   }}
   .att-home-lockup .word {{
-    font-size: 14px;
+    font-size: 13.5px;
     line-height: 20px;
     font-weight: 500;
-    letter-spacing: 0;
+    letter-spacing: -0.01em;
     color: {HOME_WORDMARK};
     white-space: nowrap;
   }}
@@ -368,7 +424,7 @@ def home_flag_css() -> str:
     overflow: visible !important;
   }}
   .stApp:has(.att-shell-v2) [data-testid="stSidebarNav"] {{
-    padding-top: 72px !important;
+    padding-top: 66px !important;
     margin-top: 0 !important;
   }}
   .stApp:has([data-testid="stSidebar"][aria-expanded="false"]) .att-home-lockup {{
@@ -376,21 +432,21 @@ def home_flag_css() -> str:
   }}
   .stApp:has(.att-shell-v2) [data-testid="stSidebarNav"] a {{
     width: 216px !important;
-    height: 36px !important;
-    min-height: 36px !important;
-    margin: 0 0 0 12px !important;
-    padding: 8px 12px !important;
-    border-radius: 6px !important;
+    height: 32px !important;
+    min-height: 32px !important;
+    margin: 1px 0 1px 12px !important;
+    padding: 6px 10px !important;
+    border-radius: 7px !important;
     display: flex !important;
     align-items: center !important;
-    gap: 12px !important;
+    gap: 10px !important;
     box-sizing: border-box !important;
-    font-size: 14px !important;
-    line-height: 20px !important;
+    font-size: 13px !important;
+    line-height: 18px !important;
     font-weight: 400 !important;
     color: {HOME_TEXT} !important;
     background: transparent !important;
-    transition: background-color 0.2s ease, color 0.28s cubic-bezier(0.4, 0, 0.2, 1) !important;
+    transition: background-color 120ms ease, color 120ms ease !important;
   }}
   .stApp:has(.att-shell-v2) [data-testid="stSidebarNav"] a span {{
     display: inline-flex !important;
@@ -406,17 +462,18 @@ def home_flag_css() -> str:
   }}
   .stApp:has(.att-shell-v2) [data-testid="stSidebarNav"] a::before {{
     content: "";
-    width: 16px;
-    height: 16px;
-    flex: 0 0 16px;
-    background-color: {HOME_TEXT};
-    -webkit-mask: var(--att-nav-icon) center / 16px 16px no-repeat;
-    mask: var(--att-nav-icon) center / 16px 16px no-repeat;
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+    background-color: {HOME_TEXT_MUTED};
+    -webkit-mask: var(--att-nav-icon) center / 15px 15px no-repeat;
+    mask: var(--att-nav-icon) center / 15px 15px no-repeat;
   }}
   .stApp:has(.att-shell-v2) [data-testid="stSidebarNav"] a[aria-current="page"] {{
     background: {HOME_CARD} !important;
     color: {HOME_TEXT} !important;
     font-weight: 400 !important;
+    box-shadow: inset 0 0 0 1px var(--color-border-subtle, rgba(255, 255, 255, 0.08)) !important;
   }}
   .stApp:has(.att-shell-v2) [data-testid="stSidebarNav"] a[aria-current="page"]::before {{
     background-color: {HOME_ACCENT};
@@ -434,7 +491,7 @@ def home_flag_css() -> str:
   .stApp:has(.att-shell-v2) [data-testid="stSidebar"] [data-testid="stRadio"] {{
     width: 100% !important;
     max-width: 216px !important;
-    margin: 0 !important;
+    margin: 4px 0 0 !important;
     overflow: visible !important;
   }}
   .stApp:has(.att-shell-v2) [data-testid="stSidebar"] [data-testid="stWidgetLabel"] {{
@@ -448,7 +505,7 @@ def home_flag_css() -> str:
   }}
   .stApp:has(.att-shell-v2) [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p {{
     color: {HOME_TEXT_MUTED} !important;
-    font-size: 12px !important;
+    font-size: 11px !important;
     line-height: 16px !important;
     font-weight: 500 !important;
     letter-spacing: 0.04em !important;
@@ -456,24 +513,56 @@ def home_flag_css() -> str:
     overflow: visible !important;
     white-space: nowrap !important;
   }}
+  /* macOS 2-segment control for Lite / Pro while keeping Streamlit radio DOM intact */
   .stApp:has(.att-shell-v2) [data-testid="stSidebar"] [data-testid="stRadio"] [role="radiogroup"] {{
     display: flex !important;
     flex-direction: row !important;
     flex-wrap: nowrap !important;
     align-items: center !important;
-    gap: 16px !important;
+    gap: 2px !important;
     width: 100% !important;
+    padding: 2px !important;
+    border-radius: 8px !important;
+    background: var(--color-bg-inset, {HOME_ART}) !important;
+    border: 1px solid var(--color-border-subtle, rgba(255, 255, 255, 0.08)) !important;
     min-height: 28px !important;
+  }}
+  .stApp:has(.att-shell-v2) [data-testid="stSidebar"] [data-testid="stRadio"] [role="radiogroup"] label {{
+    flex: 1 1 0 !important;
+    justify-content: center !important;
+    align-items: center !important;
+    height: 24px !important;
+    margin: 0 !important;
+    padding: 0 8px !important;
+    border-radius: 6px !important;
+    cursor: pointer !important;
+    transition: background-color 120ms ease, color 120ms ease !important;
+  }}
+  .stApp:has(.att-shell-v2) [data-testid="stSidebar"] [data-testid="stRadio"] [role="radiogroup"] label > div:first-child {{
+    position: absolute !important;
+    opacity: 0 !important;
+    width: 0 !important;
+    height: 0 !important;
+    margin: 0 !important;
+    overflow: hidden !important;
+    pointer-events: none !important;
+  }}
+  .stApp:has(.att-shell-v2) [data-testid="stSidebar"] [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) {{
+    background: {HOME_CARD_HOVER} !important;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22) !important;
   }}
   .stApp:has(.att-shell-v2) [data-testid="stSidebar"] [data-testid="stRadio"] [role="radiogroup"] label,
   .stApp:has(.att-shell-v2) [data-testid="stSidebar"] [data-testid="stRadio"] [role="radiogroup"] p {{
-    color: {HOME_TEXT} !important;
-    font-size: 14px !important;
+    color: {HOME_TEXT_MUTED} !important;
+    font-size: 12.5px !important;
     line-height: 16px !important;
-    font-weight: 400 !important;
+    font-weight: 500 !important;
     letter-spacing: 0 !important;
     text-transform: none !important;
     white-space: nowrap !important;
+  }}
+  .stApp:has(.att-shell-v2) [data-testid="stSidebar"] [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) p {{
+    color: {HOME_TEXT} !important;
   }}
   .stApp:has(.att-shell-v2) [data-testid="stSidebar"] [data-testid="stRadioOption"] {{
     display: flex !important;

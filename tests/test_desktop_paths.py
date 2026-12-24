@@ -491,7 +491,7 @@ def test_native_window_creates_with_url_after_health(tmp_path, monkeypatch):
     shell = create_kwargs.get("html") or ""
     assert "data-skel" not in shell
     assert "Starting" not in shell
-    assert "#192542" in shell or "#FFF6DC" in shell
+    assert "#1C1C1E" in shell or "#F5F5F7" in shell
     assert window.loaded == ["http://127.0.0.1:8501"]
     assert calls["start"][0]["private_mode"] is False
     # st.download_button and st.file_uploader are dead without these.
@@ -1094,17 +1094,16 @@ def test_desktop_app_version_is_0_1_1_not_website_package(monkeypatch):
     from audio_to_tab import __version__
 
     monkeypatch.delenv("AUDIO_TOOLS_EDITION", raising=False)
-    assert __version__ == "0.1.6"
-    assert common.desktop_app_version() == "0.1.6"
+    assert __version__ == "0.1.7"
+    assert common.desktop_app_version() == "0.1.7"
     pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.1.6"' in pyproject
+    assert 'version = "0.1.7"' in pyproject
     blurb = common.desktop_demo_blurb()
-    assert "Demo 0.1.6 (CPU)" in blurb
+    assert blurb == "Version 0.1.7"
     assert "Processing stays on this PC" not in blurb
-    assert "No account." in blurb
     assert "github" not in blurb.lower()
     assert "ATT_SECRET" not in blurb
-    cuda_blurb = common.desktop_demo_blurb("0.1.6", "cuda")
+    cuda_blurb = common.desktop_demo_blurb("0.1.7", "cuda")
     assert "NVIDIA CUDA" in cuda_blurb
 
 
@@ -1112,7 +1111,7 @@ def test_inno_and_installer_script_use_versioned_filename():
     root = Path(__file__).resolve().parents[1]
     iss = (root / "packaging" / "AudioTools.iss").read_text(encoding="utf-8")
     assert "OutputBaseFilename=AudioTools-{#AppVersion}-windows-x64-{#Flavor}-setup" in iss
-    assert '#define AppVersion "0.1.6"' in iss
+    assert '#define AppVersion "0.1.7"' in iss
     assert "VersionInfoVersion={#AppVersion}" in iss
     assert "VersionInfoProductVersion={#AppVersion}" in iss
     assert "{A7C3E8F1-4B2D-4E9A-9C1F-8D6B5A2E0F73}" in iss
@@ -1143,7 +1142,8 @@ def test_streamlit_about_is_local_demo_without_hosted_urls():
     assert "st.html(" in text
     assert "unsafe_allow_html" not in text
     assert "unsafe_allow_javascript=True" in text
-    assert "stMainMenuItem-app-settings" in text
+    # Streamlit's menu is hidden: Settings is in the sidebar, "Made with Streamlit" is not ours.
+    assert '[data-testid="stMainMenu"] {' in text
     assert 'st.button("Settings"' not in text
     # Satoshi must not blanket-override Material Icons ([class*="st-"] broke ligatures
     # into overlapping text: upload, _arrow_right, keyboard_double_*).
@@ -1158,8 +1158,8 @@ def test_streamlit_about_is_local_demo_without_hosted_urls():
     assert '[data-testid="stSidebarCollapseButton"]' in text
     assert "visibility: visible !important" in text
     assert 'section.main [data-testid="stTabs"] button' in text
-    assert "font-size: 1.4rem !important" in text
-    assert "min-height: 52px !important" in text
+    assert "font-size: 0.9rem !important" in text
+    assert "min-height: 36px !important" in text
     assert '[data-testid="stButton"] button' in text
     assert "scale(0.97)" in text
     assert "prefers-reduced-motion" in text
@@ -1174,7 +1174,11 @@ def test_tab_pdf_page_has_explicit_developer_playground_disclaimer():
     page = (root / "ui" / "pages" / "tab_pdf.py").read_text(encoding="utf-8")
     assert 'title="Tab PDF (demo)"' in app
     assert "tab_pdf.py" in app
-    # Lite and Pro both list Tab PDF (disclaimer lives on the page).
+    # Out of the sidebar, and off in the mixer, in both modes until its tabs can be trusted.
+    assert 'title="Tab PDF (demo)", visibility="hidden"' in app
+    isolate = (root / "ui" / "pages" / "isolate.py").read_text(encoding="utf-8")
+    assert "TAB_PDF_OFFERED = False" in isolate
+    assert "if carry_path and TAB_PDF_OFFERED:" in isolate
     nav_block = app.split("_nav =")[1].split("pg = st.navigation")[0]
     assert '== "Pro"' not in nav_block
     assert 'st.title(\n        "Tab PDF (demo)"' in page or 'st.title(\n        "Tab PDF (demo)",' in page
@@ -1232,9 +1236,8 @@ def test_settings_page_is_in_nav_without_sidebar_theme_or_emoji():
     assert "on_change=save_theme_state" not in app
     assert "def _persist_theme()" in page
     assert "on_change=_persist_theme" in page
-    assert "The palette is dark Tyrian blue and yellow-orange." in page
     assert re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", page) is None
-    assert "#192542" in presets
+    assert "#1C1C1E" in presets
     assert "#f6ad49" in presets
     assert "ui.pages.settings" in spec
 
@@ -1284,10 +1287,10 @@ def test_cpu_edition_windows_data_dir(tmp_path, monkeypatch):
 
 def test_window_background_color_follows_saved_light_theme(tmp_path, monkeypatch):
     launcher = _load_launcher()
-    assert launcher.window_background_color("light") == "#FFF6DC"
-    assert launcher.window_background_color("dark") == "#192542"
-    assert launcher.window_background_color("system") == "#192542"
-    assert launcher.window_background_color(None) == "#192542"
+    assert launcher.window_background_color("light") == "#F5F5F7"
+    assert launcher.window_background_color("dark") == "#1C1C1E"
+    assert launcher.window_background_color("system") == "#1C1C1E"
+    assert launcher.window_background_color(None) == "#1C1C1E"
 
     monkeypatch.delenv("AUDIO_TOOLS_DATA_DIR", raising=False)
     assert launcher._saved_window_theme_mode() is None
@@ -1295,7 +1298,7 @@ def test_window_background_color_follows_saved_light_theme(tmp_path, monkeypatch
     (tmp_path / "theme_config.json").write_text('{"mode": "light"}', encoding="utf-8")
     monkeypatch.setenv("AUDIO_TOOLS_DATA_DIR", str(tmp_path))
     assert launcher._saved_window_theme_mode() == "light"
-    assert launcher.window_background_color(launcher._saved_window_theme_mode()) == "#FFF6DC"
+    assert launcher.window_background_color(launcher._saved_window_theme_mode()) == "#F5F5F7"
 
     (tmp_path / "theme_config.json").write_text("{", encoding="utf-8")
     assert launcher._saved_window_theme_mode() is None
@@ -1352,3 +1355,84 @@ def test_spawn_server_rotates_server_log_before_appending(tmp_path, monkeypatch)
     launcher._spawn_server(tmp_path, 8501)
     assert (tmp_path / "logs" / "server.log.1").read_text(encoding="utf-8") == "x" * 11
     assert log.read_text(encoding="utf-8") == ""
+
+
+def test_streamlit_skips_the_forced_gc_after_every_run(tmp_path):
+    """With torch loaded, Streamlit's post-run gc.collect() took ~54 ms per run while
+    holding the GIL. Python's own collector still runs."""
+    launcher = _load_launcher()
+    assert "--runner.postScriptGC=false" in launcher._streamlit_server_argv(tmp_path, 8501)
+    config = (Path(__file__).resolve().parents[1] / ".streamlit" / "config.toml").read_text(encoding="utf-8")
+    assert "[runner]\n" in config and "postScriptGC = false" in config
+
+
+def test_release_workflow_can_read_its_version_and_opens_the_app():
+    """The version job had no checkout, so it read a file that was not there."""
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github" / "workflows" / "desktop-release.yml").read_text(encoding="utf-8")
+    version_job = workflow[workflow.find("  version:") : workflow.find("\n  build:")]
+    assert -1 < version_job.find("actions/checkout") < version_job.find("- name: Read version")
+    opens = workflow.find("packaging/check_app_opens.py")
+    assert workflow.find("- name: PyInstaller onedir") < opens
+    assert opens < workflow.find("- name: Package macOS pkg")
+    assert (root / "packaging" / "check_app_opens.py").is_file()
+
+
+def test_locked_versions_are_exact():
+    root = Path(__file__).resolve().parents[1]
+    locks = sorted((root / "packaging" / "locks").glob("*.txt"))
+    assert locks
+    for lock in locks:
+        lines = [
+            line
+            for line in lock.read_text(encoding="utf-8").splitlines()
+            if line and not line.startswith(("#", "--"))
+        ]
+        assert lines and all("==" in line for line in lines), lock.name
+        assert not any(line.lower().startswith("yt-dlp") for line in lines), lock.name
+        # TensorFlow needs numpy 1 and the vocal separator needs numpy 2.
+        assert not any(line.lower().startswith("tensorflow") for line in lines), lock.name
+
+
+def test_every_release_build_installs_from_a_lock():
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github" / "workflows" / "desktop-release.yml").read_text(encoding="utf-8")
+    for name in ("macos-arm64", "windows-cpu", "windows-cuda"):
+        assert f"--no-deps -r packaging/locks/{name}.txt" in workflow
+        assert (root / "packaging" / "locks" / f"{name}.txt").is_file()
+    assert "macos-15-intel" not in workflow
+    assert 'pip install -e ".[' not in workflow
+
+
+@pytest.mark.parametrize(("deleted", "offered"), [(0, False), (2, True)])
+def test_empty_is_offered_only_when_there_are_deleted_songs(monkeypatch, deleted, offered):
+    """A greyed-out Empty menu with nothing in it still looked like something to press."""
+    from streamlit.testing.v1 import AppTest
+
+    import ui.pages.settings as settings
+
+    monkeypatch.setattr(settings, "trash_usage", lambda _root: (deleted, deleted * 1024**2))
+
+    def script():
+        from ui.pages import settings
+
+        settings._render_storage()
+
+    at = AppTest.from_function(script).run()
+    assert not at.exception
+    labels = [popover.proto.popover.label for popover in at.get("popover")]
+    assert ("Empty" in labels) is offered
+    assert "Free up space" in labels
+
+
+def test_release_notes_name_this_releases_own_version():
+    """The notes said 0.1.6 by hand, so the next release would have named old files."""
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github" / "workflows" / "desktop-release.yml").read_text(encoding="utf-8")
+    release = workflow[workflow.find("\n  release:") :]
+    assert "needs: [version, build]" in release
+    notes = release[release.find("body: |") :]
+    assert "${{ needs.version.outputs.version }}" in notes
+    typed = [line for line in notes.splitlines() if "0.1.6" in line]
+    # Only the line about the last Intel installer may name an old version.
+    assert all("Intel" in line for line in typed), typed

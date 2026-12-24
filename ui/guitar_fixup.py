@@ -247,6 +247,9 @@ def split_mixer_guitar_lead_rhythm(
     ``message`` says why. New files are recorded in the run's ``meta.json`` so
     they survive a reopen from the library. Nothing is deleted.
     """
+    import inspect
+
+    from audio_to_tab.debug_telemetry import is_stem_telemetry_enabled, write_debug_telemetry_bundle
     from audio_to_tab.lead_rhythm import split_lead_rhythm_guitar
 
     from ui.common import update_run_artifacts
@@ -255,16 +258,42 @@ def split_mixer_guitar_lead_rhythm(
     if guitar is None or not Path(guitar).is_file():
         return GuitarFixupResult(False, "This song has no Guitar track to split.")
     vocals = stem_paths.get("vocals")
+    bass = stem_paths.get("bass")
+    drums = stem_paths.get("drums")
+    telemetry_on = is_stem_telemetry_enabled()
+    lr_trace: dict[str, Any] = {}
+    lr_kwargs: dict[str, Any] = {
+        "emit_mode": "prefer_split",
+        "vocals_path": Path(vocals) if vocals and Path(vocals).is_file() else None,
+        "bass_path": Path(bass) if bass and Path(bass).is_file() else None,
+        "drums_path": Path(drums) if drums and Path(drums).is_file() else None,
+    }
+    if telemetry_on:
+        sig = inspect.signature(split_lead_rhythm_guitar)
+        if "telemetry_out" in sig.parameters or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            lr_kwargs["telemetry_out"] = lr_trace
     try:
         extra, diag = split_lead_rhythm_guitar(
             Path(guitar),
             Path(run_dir),
-            emit_mode="prefer_split",
-            vocals_path=Path(vocals) if vocals and Path(vocals).is_file() else None,
+            **lr_kwargs,
         )
     except Exception as exc:
         return GuitarFixupResult(False, f"Lead/rhythm split failed: {exc}")
     updates = {name: str(path) for name, path in extra.items()}
+    if telemetry_on:
+        try:
+            merged = {**stem_paths, **extra}
+            bundle_path = write_debug_telemetry_bundle(
+                output_dir=Path(run_dir),
+                artifacts=merged,
+                lead_rhythm_trace=lr_trace or None,
+            )
+            updates["debug_telemetry_bundle"] = str(bundle_path)
+        except Exception:
+            pass
     update_run_artifacts(Path(run_dir), updates)
     return GuitarFixupResult(True, diag.user_message, artifact_updates=updates)
 

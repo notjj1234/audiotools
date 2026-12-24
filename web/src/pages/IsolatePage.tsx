@@ -158,7 +158,9 @@ export function IsolatePage() {
   });
   const [guitarTrack, setGuitarTrack] = useState<GuitarTrackChoice>("guitar_demucs_6s");
   const [vocalsInstrumentalOnly, setVocalsInstrumentalOnly] = useState(false);
-  const [leadRhythm, setLeadRhythm] = useState(false);
+  const [leadGuitarOn, setLeadGuitarOn] = useState(true);
+  const [rhythmGuitarOn, setRhythmGuitarOn] = useState(true);
+  const leadRhythm = leadGuitarOn && rhythmGuitarOn;
   const [leadRhythmView, setLeadRhythmView] = useState<LeadRhythmView>("split");
   const [notice, setNotice] = useState<SplitNotice | null>(null);
   const [processingMode, setProcessingMode] = useState("auto");
@@ -510,26 +512,54 @@ export function IsolatePage() {
                       type="radio"
                       name="guitar_track"
                       checked={guitarTrack === id}
-                      onChange={() => setGuitarTrack(id)}
+                      onChange={() => {
+                        setGuitarTrack(id);
+                        if (id !== "none" && !leadGuitarOn && !rhythmGuitarOn) {
+                          setLeadGuitarOn(true);
+                          setRhythmGuitarOn(true);
+                        }
+                      }}
                     />{" "}
                     {label}
                   </label>
                 ))}
                 {guitarTrack !== "none" && !vocalsInstrumentalOnly ? (
-                  <label className="field" style={{ marginTop: "0.5rem" }}>
-                    <input
-                      type="checkbox"
-                      checked={leadRhythm}
-                      onChange={(e) => setLeadRhythm(e.target.checked)}
-                    />{" "}
-                    Split lead and rhythm guitar
+                  <div className="stack" style={{ marginTop: "0.5rem" }}>
+                    <label className="field">
+                      <input
+                        type="checkbox"
+                        checked={leadGuitarOn}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setLeadGuitarOn(next);
+                          if (!next && !rhythmGuitarOn) {
+                            setGuitarTrack("none");
+                          }
+                        }}
+                      />{" "}
+                      Lead guitar
+                    </label>
+                    <label className="field">
+                      <input
+                        type="checkbox"
+                        checked={rhythmGuitarOn}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setRhythmGuitarOn(next);
+                          if (!next && !leadGuitarOn) {
+                            setGuitarTrack("none");
+                          }
+                        }}
+                      />{" "}
+                      Rhythm guitar
+                    </label>
                     <span className="hint" style={{ display: "block" }}>
-                      Tries to split the guitar into Lead and Rhythm by when each part plays and
-                      where it sits in the mix. Whenever two parts are found you get Lead and
-                      Rhythm (if it isn't sure which is the lead, the labels are a best guess).
-                      Only a single guitar part stays one Guitar track, with a note saying why.{" Two guitars playing together in the center stay one Guitar track. A high-versus-low cut is not labeled Lead and Rhythm."}
+                      Only one guitar in the song? Unselect Lead guitar and keep Rhythm guitar.
+                      When both are selected, Lead and Rhythm are split when two distinct parts
+                      are found. Two guitars playing together in the center stay one Guitar track.
+                      A high-versus-low cut is not labeled Lead and Rhythm.
                     </span>
-                  </label>
+                  </div>
                 ) : null}
               </fieldset>
             </>

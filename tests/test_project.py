@@ -352,3 +352,48 @@ def test_load_tab_for_run_returns_measures_and_pdf_url(tmp_path: Path):
     assert tab["document"] == {"title": "Song", "tuning": "standard"}
     assert tab["measures"] == [{"index": 1, "start": 0.0, "end": 2.0}]
     assert tab["pdfUrl"] == "/media/tab.pdf"
+
+
+def test_practice_edits_are_saved_with_the_song(tmp_path: Path):
+    """Edited chords, section names, lyrics and tab lived only in the page, so
+    reopening the song lost them."""
+    _write_meta(tmp_path)
+    project, _warning = load_project(tmp_path)
+    assert project["edits"] == {}
+    update_from_mixer(
+        project,
+        {"practiceEdits": {"chords": {"0.043": "Am"}, "sections": {"18.000": "Solo"}}},
+    )
+    assert save_project(tmp_path, project)
+    loaded, _warning = load_project(tmp_path)
+    assert loaded["edits"] == {"chords": {"0.043": "Am"}, "sections": {"18.000": "Solo"}}
+    # An ordinary mixer report says nothing about edits, so it must not clear them.
+    update_from_mixer(loaded, {"volumesDb": {"bass": -3}})
+    assert loaded["edits"]["chords"] == {"0.043": "Am"}
+    # Undoing every edit does clear them.
+    update_from_mixer(loaded, {"practiceEdits": {}})
+    assert loaded["edits"] == {}
+
+
+def test_practice_edits_drop_anything_unexpected():
+    project = default_project()
+    update_from_mixer(
+        project,
+        {
+            "practiceEdits": {
+                "chords": {"1.000": "G", "x": 4, "2.000": "y" * 9000, "3.000": ""},
+                "nonsense": {"1.000": "G"},
+                "tab": ["no"],
+            }
+        },
+    )
+    assert project["edits"] == {"chords": {"1.000": "G"}}
+
+
+def test_practice_edits_apply_to_a_chord_list_by_start_time():
+    from ui.project import apply_chord_edits
+
+    chords = [{"start": 0.0429, "symbol": "G#7"}, {"start": 1.5, "symbol": "F"}]
+    edited = apply_chord_edits(chords, {"chords": {"0.043": "Am", "99.000": "C"}})
+    assert [chord["symbol"] for chord in edited] == ["Am", "F"]
+    assert chords[0]["symbol"] == "G#7"

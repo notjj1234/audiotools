@@ -40,6 +40,8 @@ export function formatPracticeSpeedLabel(rate: number): string {
 export function formatPracticeKeyLabel(semitones: number): string {
   const n = clampPracticeSemitones(semitones);
   if (n > 0) return `Key +${n}`;
+  // "Key 0" read like a setting with no unit; zero is just the song's own key.
+  if (n === 0) return "Key: original";
   return `Key ${n}`;
 }
 

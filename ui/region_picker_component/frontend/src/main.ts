@@ -443,5 +443,10 @@ async function onRender(event: Event): Promise<void> {
 }
 
 Streamlit.events.addEventListener(Streamlit.RENDER_EVENT, onRender);
+try {
+  window.frameElement?.removeAttribute("title");
+} catch {
+  /* cross-origin host */
+}
 Streamlit.setComponentReady();
 Streamlit.setFrameHeight();

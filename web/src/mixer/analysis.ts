@@ -378,7 +378,8 @@ export function replaceLyricLine(current: string, typed: string): string {
 export function replaceMeasureText(current: string, typed: string): string | null {
   void current;
   const text = typed.trim();
-  if (!/^[\d\-xX|.\s]+$/.test(text)) return null;
+  // String names, held notes (=) and the usual hammer, pull, slide and bend marks.
+  if (!/^[\d\-=xX|.\s#eEaAdDgGbBhprs/\\~()]+$/.test(text)) return null;
   return text;
 }
 

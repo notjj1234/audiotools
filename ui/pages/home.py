@@ -6,10 +6,12 @@ import hashlib
 import json
 import secrets
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import streamlit as st
 
+from audio_to_tab.hardware import prewarm_desktop_probe
 from ui.common import DATA_DIR, edition_product_name, list_recent_runs
 from ui.library_song import (
     TRASH_DIR_NAME,
@@ -28,7 +30,7 @@ from ui.setlists import (
     rename_setlist,
     save_setlists,
 )
-from ui.design_tokens import ui_v2_enabled
+from ui.design_tokens import home_theme_vars, ui_v2_enabled
 from ui.isolate_jobs import (
     forget_jobs_for_run,
     list_jobs,
@@ -36,6 +38,7 @@ from ui.isolate_jobs import (
     sweep_storage_once,
 )
 from ui.isolate_state import (
+    get_effective_theme_mode,
     ISOLATE_SKIP_REHYDRATE_KEY,
     ISOLATE_UI_STATE_FILENAME,
     ISOLATE_USER_ID_FILENAME,
@@ -44,6 +47,7 @@ from ui.isolate_state import (
     SOURCE_KIND_YOUTUBE,
     add_open_mix_tab,
     apply_stored_isolate_ui_state,
+    focus_new_draft_tab,
     format_source_title,
     infer_source_kind,
     load_persist_isolate_user_id,
@@ -51,6 +55,7 @@ from ui.isolate_state import (
     open_new_draft_tab,
     read_isolate_ui_state,
     recent_runs_with_owner_fallback,
+    unused_new_draft_tab,
     youtube_video_id,
 )
 
@@ -137,25 +142,13 @@ def library_row_is_present(row: dict) -> bool:
         return False
 
 
-def library_rows(owner: str | None, *, limit: int = 40) -> list[dict]:
+def library_rows(owner: str | None) -> list[dict]:
     """Isolate runs that still have a wav, newest first. Same owner rule as Isolate."""
-    owned = list_recent_runs("isolate", limit=limit, owner=owner)
-    everyone = list_recent_runs("isolate", limit=limit)
+    owned = list_recent_runs("isolate", limit=None, owner=owner)
+    everyone = owned if owned else list_recent_runs("isolate", limit=None)
     recent = recent_runs_with_owner_fallback(owned, everyone)
-    merged = merge_library_runs(recent, list_jobs(limit=limit))
-    return [row for row in merged if library_row_is_present(row)][:limit]
-
-
-def _share_token(run_dir: str) -> str:
-    if not run_dir:
-        return ""
-    path = Path(run_dir) / "share.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError, UnicodeError):
-        return ""
-    token = str(data.get("token") or "") if isinstance(data, dict) else ""
-    return "" if "/" in token or "\\" in token else token
+    merged = merge_library_runs(recent, list_jobs(limit=40))
+    return [row for row in merged if library_row_is_present(row)]
 
 
 def run_label(row: dict) -> str:
@@ -206,7 +199,11 @@ def _load_saved_tabs() -> None:
 def open_new_separation() -> None:
     """Land on Isolate's upload form, with the New draft selected."""
     _load_saved_tabs()
-    open_new_draft_tab(st.session_state, fresh=True)
+    unused = unused_new_draft_tab(st.session_state, list_jobs(limit=50))
+    if unused:
+        focus_new_draft_tab(st.session_state, unused)
+    else:
+        open_new_draft_tab(st.session_state, fresh=True)
     _go("isolate.py")
 
 
@@ -247,6 +244,12 @@ def analysis_summary(row: dict) -> dict | None:
     return summary
 
 
+def _whole_bpm(bpm: float) -> int:
+    """Tempo as a metronome shows it. Halves round up, as the mixer's Math.round
+    does; Python's round() would send 120.5 to 120 and the two would disagree."""
+    return int(bpm + 0.5)
+
+
 def analysis_line(summary: dict | None) -> str:
     """Small Home row line: BPM · Key · Sections."""
     if not summary:
@@ -257,7 +260,7 @@ def analysis_line(summary: dict | None) -> str:
     except (TypeError, ValueError):
         bpm = 0.0
     if bpm > 0:
-        bpm_text = f"BPM {bpm:.0f}" if abs(bpm - round(bpm)) < 0.05 else f"BPM {bpm:.1f}"
+        bpm_text = f"BPM {_whole_bpm(bpm)}"
     key_text = str(summary.get("key") or "Key —")
     raw_sections = summary.get("section_count")
     try:
@@ -469,6 +472,16 @@ def _flash(message: str, *, error: bool = False) -> None:
     st.session_state["home_flash"] = (str(message), bool(error))
 
 
+def _flash_analysis(ok: bool, message: str) -> None:
+    """Say how an analysis went. Its notes (no lyrics engine, say) stay in its diagnostics file."""
+    if not ok:
+        _flash(message, error=True)
+    elif "no chords detected" in message or "chord detection failed" in message:
+        _flash("Analysis ready, but no chords were found.")
+    else:
+        _flash("Analysis ready. Open Practice.")
+
+
 _TOKEN_MAP: dict[str, str] = {}
 
 
@@ -490,11 +503,30 @@ def clock_duration(raw: object) -> str:
     return f"{minutes}:{secs:02d}"
 
 
+@lru_cache(maxsize=1024)
+def _stored_duration(path: str, mtime_ns: int) -> float | None:
+    """Length in one analysis.json. Cached: the file also holds every chord."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data.get("duration_sec") if isinstance(data, dict) else None
+
+
 def existing_duration(row: dict, summary: dict | None) -> str:
-    """Song length already stored on the job or the analysis. Never probed."""
+    """Song length already stored on the job or the analysis. Audio is never probed."""
     raw = row.get("audio_duration_sec")
     if raw is None and isinstance(summary, dict):
         raw = summary.get("duration_sec")
+    if raw is None:
+        # Songs saved before the summary carried the length.
+        path = (row.get("artifacts") or {}).get("analysis")
+        try:
+            mtime_ns = Path(str(path)).stat().st_mtime_ns if path else None
+        except OSError:
+            mtime_ns = None
+        if mtime_ns is not None:
+            raw = _stored_duration(str(path), mtime_ns)
     return clock_duration(raw)
 
 
@@ -508,9 +540,7 @@ def existing_tempo(summary: dict | None) -> str:
         return ""
     if bpm != bpm or bpm <= 0:
         return ""
-    if abs(bpm - round(bpm)) < 0.05:
-        return str(int(round(bpm)))
-    return f"{bpm:.1f}"
+    return str(_whole_bpm(bpm))
 
 
 def build_home_props(
@@ -542,7 +572,6 @@ def build_home_props(
         public_rows.append(
             {
                 "token": token,
-                "share": _share_token(run_dir),
                 "title": run_label(row),
                 "subtitle": row_analysis_subtitle(summary, run_dir, analysis_status),
                 "state": row_analysis_state(summary, run_dir, analysis_status),
@@ -662,13 +691,13 @@ def library_delete_message(moved: int, failed: int) -> tuple[str, bool] | None:
     if moved and failed:
         return (f"Deleted {moved}. {failed} could not be deleted.", True)
     if moved == 1:
-        return ("Deleted 1 mix. You can recover it from Deleted.", False)
+        return ("Deleted 1 song. You can recover it from Deleted.", False)
     if moved:
-        return (f"Deleted {moved} mixes. You can recover them from Deleted.", False)
+        return (f"Deleted {moved} songs. You can recover them from Deleted.", False)
     if failed == 1:
-        return ("Could not delete 1 mix.", True)
+        return ("Could not delete 1 song.", True)
     if failed:
-        return (f"Could not delete {failed} mixes.", True)
+        return (f"Could not delete {failed} songs.", True)
     return None
 
 
@@ -735,7 +764,13 @@ def _handle_home_event(event: dict, tokens: dict[str, str]) -> None:
     if kind == "recover_song":
         run_dir = tokens.get(ident)
         if run_dir:
-            recover_library_song(Path(run_dir), DATA_DIR)
+            recovered = recover_library_song(Path(run_dir), DATA_DIR) is not None
+            _flash(
+                "Recovered 1 song. It is back in your library."
+                if recovered
+                else "Could not recover that song.",
+                error=not recovered,
+            )
         st.rerun()
         return
     if kind == "delete_setlist":
@@ -751,8 +786,7 @@ def _handle_home_event(event: dict, tokens: dict[str, str]) -> None:
         st.rerun()
         return
     if kind == "open_card":
-        # "Pick a local file" still opens Isolation. Page cards were removed;
-        # YouTube / Tab PDF live in the sidebar only.
+        # "Add a song" opens Isolation's New tab, which takes a file or YouTube.
         if ident == "learn":
             open_new_separation()
         return
@@ -768,9 +802,27 @@ def _handle_home_event(event: dict, tokens: dict[str, str]) -> None:
         st.rerun()
 
 
+def _session_nonce() -> str:
+    """One nonce per session. A new one per run dropped clicks made mid-refresh, and
+    renamed every row, which unticked the songs picked in Select."""
+    if not st.session_state.get("home_v2_nonce"):
+        st.session_state["home_v2_nonce"] = secrets.token_hex(8)
+    return str(st.session_state["home_v2_nonce"])
+
+
+def _is_new_click(event: object) -> bool:
+    """True once per click. Streamlit hands back the last event on every later run."""
+    if not isinstance(event, dict) or event.get("nonce") != _session_nonce():
+        return False
+    click = str(event.get("click") or "")
+    if not click or click == st.session_state.get("home_v2_click"):
+        return False
+    st.session_state["home_v2_click"] = click
+    return True
+
+
 def _main_v2() -> None:
     st.html('<div class="att-home-v2" hidden></div>')
-    stored_nonce = st.session_state.get("home_v2_nonce")
     stored_tokens = dict(st.session_state.get("home_v2_tokens") or {})
     owner = load_persist_isolate_user_id(st.session_state, DATA_DIR / ISOLATE_USER_ID_FILENAME)
     rows = library_rows(owner if isinstance(owner, str) else None)
@@ -796,9 +848,10 @@ def _main_v2() -> None:
         locale=str(st.session_state.get("home_v2_locale") or "en"),
         trashed=[trashed_row(path) for path in list_trashed_songs(DATA_DIR)],
         analysis_status=read_background_analysis_status(),
+        nonce=_session_nonce(),
     )
     props["activeSetlist"] = active_setlist_id(props["setlists"])
-    st.session_state["home_v2_nonce"] = props["nonce"]
+    props["themeVars"] = home_theme_vars(get_effective_theme_mode(st.session_state))
     st.session_state["home_v2_tokens"] = dict(_TOKEN_MAP)
     try:
         from ui.home_component import home_build_is_complete, home_library
@@ -816,8 +869,9 @@ def _main_v2() -> None:
     if show_loading and pending:
         st.session_state["home_v2_pending_shown"] = True
         st.rerun()
-    if isinstance(event, dict) and event.get("nonce") == stored_nonce:
-        _handle_home_event(event, stored_tokens)
+    if _is_new_click(event):
+        # Last run's tokens too: the clicked song may have just left the list.
+        _handle_home_event(event, {**stored_tokens, **_TOKEN_MAP})
     if pending and st.session_state.get("home_v2_pending_shown"):
         run_dir = str(pending)
         st.session_state.pop("home_v2_pending", None)
@@ -825,10 +879,7 @@ def _main_v2() -> None:
         from ui.isolate_jobs import analyse_existing_run
 
         ok, message = analyse_existing_run(run_dir)
-        _flash(
-            message,
-            error=not ok or str(message).startswith("Analysis ready with warnings"),
-        )
+        _flash_analysis(ok, message)
         st.rerun()
 
 
@@ -917,22 +968,20 @@ def _main_legacy() -> None:
                         "Analyse",
                         key=f"home_analyse_{index}",
                         width="stretch",
-                        help="Build chords, sections, lyrics, key, and BPM for this run.",
+                        help="Build chords, sections, lyrics, key, and BPM for this song.",
                     ):
                         from ui.isolate_jobs import analyse_existing_run
 
                         with st.spinner("Analysing song…"):
                             ok, message = analyse_existing_run(run_dir)
-                        _flash(
-                            message,
-                            error=not ok
-                            or message.startswith("Analysis ready with warnings"),
-                        )
+                        _flash_analysis(ok, message)
                         st.rerun()
 
 
 def main() -> None:
     sweep_storage_once()
+    # Opening or adding a song needs the torch probe; start it off the click path.
+    prewarm_desktop_probe()
     if ui_v2_enabled():
         _main_v2()
         return

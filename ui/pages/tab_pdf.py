@@ -301,10 +301,11 @@ def main() -> None:
                 onset_threshold = st.slider("Onset threshold", 0.3, 0.9, 0.5, 0.05)
                 frame_threshold = st.slider("Frame threshold", 0.2, 0.8, 0.3, 0.05)
 
-        uploaded = st.file_uploader(
-            "Upload MP3 / WAV / FLAC / M4A",
-            type=AUDIO_UPLOAD_TYPES,
-        )
+        with st.container(key="tab_pdf_upload"):
+            uploaded = st.file_uploader(
+                "Upload MP3 / WAV / FLAC / M4A",
+                type=AUDIO_UPLOAD_TYPES,
+            )
         st.caption(f"{max_upload_caption()} Files are processed locally.")
         using_carry_over = bool(
             not uploaded and carry_over_path and Path(carry_over_path).exists()
@@ -372,7 +373,7 @@ def main() -> None:
                     progress_bar = st.progress(0.0)
 
                     def on_progress(stage: str, message: str) -> None:
-                        status.update(label=f"[{stage}] {message}")
+                        status.update(label=message)
                         if stage in stage_order:
                             progress_bar.progress(
                                 (stage_order.index(stage) + 1) / len(stage_order)

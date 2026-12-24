@@ -8,24 +8,18 @@ from pathlib import Path
 import streamlit as st
 
 from audio_to_tab.phase3 import (
-    GENERATION_MESSAGE,
-    INSTRUMENTS,
-    VOICE_MESSAGE,
     add_comment,
     add_midi_note,
     add_note,
     apply_bus,
     auto_mix_volumes,
-    create_share,
     delete_midi_note,
     export_setlist,
     generation_result,
     import_setlist,
-    load_session,
     load_studio,
     name_voice,
     open_library_song,
-    open_share,
     peak_master,
     remember_library_folder,
     remember_sync_folder,
@@ -34,7 +28,6 @@ from audio_to_tab.phase3 import (
     restore_project,
     save_custom_voice,
     save_prompt,
-    save_session,
     save_song_to_library,
     save_studio,
     set_bus,
@@ -42,7 +35,6 @@ from audio_to_tab.phase3 import (
     set_clip_automation,
     set_stem_trim,
     snapshot_project,
-    stem_catalogue,
     sync_library,
     upsert_clip,
     write_daw_zip,
@@ -54,6 +46,7 @@ from ui.desktop_export import choose_export_dir
 from ui.isolate_state import (
     ISOLATE_UI_STATE_FILENAME,
     isolate_ui_state_payload,
+    stem_label_for_id,
     write_isolate_ui_state,
 )
 from ui.project import load_project, save_project
@@ -66,10 +59,31 @@ def _persist() -> None:
     )
 
 
+def _folder_row(title: str, help_text: str, session_key: str, remember, *, key: str) -> str:
+    """One folder: what it is for, where it is, and a button to choose it."""
+    folder = str(st.session_state.get(session_key) or "")
+    text_col, action_col = st.columns([3, 1], vertical_alignment="center")
+    text_col.markdown(f"**{title}**  \n{help_text}")
+    if folder:
+        text_col.caption(folder)
+    if action_col.button("Change" if folder else "Choose", key=key, width="stretch"):
+        picked = choose_export_dir()
+        if picked:
+            st.session_state[session_key] = remember(dict(st.session_state), str(picked))[session_key]
+            _persist()
+            st.rerun()
+    return folder
+
+
 def render_library_tools() -> None:
-    st.subheader("Library folder")
-    folder = str(st.session_state.get("library_folder") or "")
-    st.caption(folder or "No library folder yet.")
+    st.subheader("Folders")
+    folder = _folder_row(
+        "Library folder",
+        "Copies of the songs you save from Song studio.",
+        "library_folder",
+        remember_library_folder,
+        key="phase3_library_folder",
+    )
     if folder and Path(folder).is_dir():
         songs = [
             path.name
@@ -81,58 +95,21 @@ def render_library_tools() -> None:
             if st.button("Open library song", key="phase3_open_library_song"):
                 open_selected_library_song(choice)
                 st.caption("Opened that song on this computer.")
-    if st.button("Choose library folder", key="phase3_library_folder"):
-        picked = choose_export_dir()
-        if picked:
-            remembered = remember_library_folder(dict(st.session_state), str(picked))
-            st.session_state["library_folder"] = remembered["library_folder"]
-            _persist()
-            st.rerun()
-    sync = str(st.session_state.get("sync_folder") or "")
-    st.caption(sync or "No sync folder yet.")
-    if st.button("Choose sync folder", key="phase3_sync_folder"):
-        picked = choose_export_dir()
-        if picked:
-            remembered = remember_sync_folder(dict(st.session_state), str(picked))
-            st.session_state["sync_folder"] = remembered["sync_folder"]
-            _persist()
-            st.rerun()
-    if folder and sync and st.button("Sync library", key="phase3_sync"):
-        count = sync_library(Path(folder), Path(sync))
-        st.caption(f"Synced {count} song(s).")
-    if folder and sync and st.button("Restore library", key="phase3_restore_sync"):
-        count = restore_library(Path(sync), Path(folder))
-        st.caption(f"Restored {count} song(s).")
-
-    st.subheader("27 stems")
-    for row in stem_catalogue():
-        state = "installed" if row["installed"] else "not installed"
-        st.caption(f"{row['name']} — {state}")
-
-    st.subheader("Studio")
-    result = generation_result()
-    st.caption(result["message"])
-    st.caption("Sample generation: " + GENERATION_MESSAGE)
-    st.caption(VOICE_MESSAGE)
-    for item in INSTRUMENTS:
-        st.caption(f"{item['name']} — not installed")
-    st.caption("Lite and Pro stay the only plan switch.")
-    code = st.text_input("Session code", key="phase3_session_code")
-    if st.button("Load session", key="phase3_load_session") and code.strip():
-        loaded = load_session(DATA_DIR, code.strip())
-        if loaded:
-            st.json(loaded.get("mixer") or {})
-        else:
-            st.caption("No session with that code on this computer.")
-    token = st.text_input("Share token", key="phase3_share_token")
-    if st.button("Open share", key="phase3_open_share") and token.strip():
-        found = open_share(DATA_DIR, token.strip())
-        if found:
-            st.session_state["isolate_viewing_run_dir"] = str(found)
-            st.session_state["isolate_run_dir"] = str(found)
-            st.caption("Opened that song on this computer.")
-        else:
-            st.caption("No song has that token.")
+    sync = _folder_row(
+        "Backup folder",
+        "A second copy of your library, such as an external drive.",
+        "sync_folder",
+        remember_sync_folder,
+        key="phase3_sync_folder",
+    )
+    if folder and sync:
+        back_up, restore = st.columns(2)
+        if back_up.button("Back up now", key="phase3_sync", width="stretch"):
+            count = sync_library(Path(folder), Path(sync))
+            st.caption(f"Backed up {count} song(s).")
+        if restore.button("Restore from backup", key="phase3_restore_sync", width="stretch"):
+            count = restore_library(Path(sync), Path(folder))
+            st.caption(f"Restored {count} song(s).")
 
 
 _STUDIO_SECTIONS = {
@@ -140,7 +117,7 @@ _STUDIO_SECTIONS = {
     "notes": "Notes",
     "ideas": "Ideas & voice",
     "midi": "MIDI & takes",
-    "share": "Share & export",
+    "share": "Export",
 }
 
 
@@ -172,25 +149,72 @@ def render_song_studio(run_dir: Path) -> None:
         _render_studio_share(run_dir)
 
 
-def _render_studio_edit(run_dir: Path, project: dict, studio: dict) -> None:
+def _song_tracks(run_dir: Path) -> list[str]:
+    """Ids of this song's tracks whose audio is still on disk."""
+    try:
+        meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    artifacts = meta.get("artifacts") if isinstance(meta, dict) else None
+    if not isinstance(artifacts, dict):
+        return []
+    return [
+        name
+        for name, path in artifacts.items()
+        if str(path).lower().endswith(".wav") and Path(str(path)).is_file()
+    ]
+
+
+def _render_trims(run_dir: Path, project: dict) -> None:
+    st.markdown("**Trim a track**")
     trims = project.get("stem_trims") if isinstance(project.get("stem_trims"), dict) else {}
-    st.markdown("**Trim a stem**")
-    if trims:
-        for name, trim in trims.items():
-            st.caption(f"{name} trim {trim.get('start')}–{trim.get('end')} s")
+    for name, trim in trims.items():
+        text_col, remove_col = st.columns([4, 1], vertical_alignment="center")
+        with text_col:
+            st.caption(
+                f"{stem_label_for_id(name)} plays {trim.get('start')}–{trim.get('end')} s only"
+            )
+        with remove_col:
+            if st.button(
+                "Remove",
+                key=f"trim_remove_{run_dir.name}_{name}",
+                type="tertiary",
+                width="stretch",
+            ):
+                snapshot_project(run_dir)
+                project["stem_trims"] = {k: v for k, v in trims.items() if k != name}
+                save_project(run_dir, project, force=True)
+                st.rerun()
+    tracks = _song_tracks(run_dir)
+    if not tracks:
+        st.caption("This song has no tracks to trim.")
+        return
     name_col, start_col, end_col, save_col = st.columns([2, 1, 1, 1], vertical_alignment="bottom")
     with name_col:
-        stem = st.text_input("Stem trim name", value="vocals", key=f"trim_name_{run_dir.name}")
+        stem = st.selectbox(
+            "Track", tracks, format_func=stem_label_for_id, key=f"trim_name_{run_dir.name}"
+        )
     with start_col:
-        start = st.number_input("Trim start", value=0.0, key=f"trim_start_{run_dir.name}")
+        start = st.number_input(
+            "Start (sec)", min_value=0.0, value=0.0, key=f"trim_start_{run_dir.name}"
+        )
     with end_col:
-        end = st.number_input("Trim end", value=0.0, key=f"trim_end_{run_dir.name}")
+        end = st.number_input(
+            "End (sec)", min_value=0.0, value=0.0, key=f"trim_end_{run_dir.name}"
+        )
     with save_col:
-        if st.button("Save trim", key=f"trim_save_{run_dir.name}", width="stretch"):
-            snapshot_project(run_dir)
-            set_stem_trim(project, stem, float(start), float(end))
-            save_project(run_dir, project, force=True)
-            st.rerun()
+        save = st.button("Save trim", key=f"trim_save_{run_dir.name}", width="stretch")
+    if save and end <= start:
+        st.toast("Set an end that comes after the start.")
+    elif save:
+        snapshot_project(run_dir)
+        set_stem_trim(project, stem, float(start), float(end))
+        save_project(run_dir, project, force=True)
+        st.rerun()
+
+
+def _render_studio_edit(run_dir: Path, project: dict, studio: dict) -> None:
+    _render_trims(run_dir, project)
 
     st.markdown("**Clips**")
     for clip in studio.get("clips") or []:
@@ -253,12 +277,12 @@ def _render_studio_edit(run_dir: Path, project: dict, studio: dict) -> None:
     with master_col:
         master = st.button("Master", key=f"master_{run_dir.name}", width="stretch")
     if master:
-        wavs = sorted(run_dir.glob("*.wav"))
-        if not wavs:
-            st.caption("Save a mix first.")
+        mix = run_dir / "current_mix.wav"
+        if not mix.is_file():
+            st.caption("Open Export and choose Save current mix first. Master works on that file.")
         else:
-            peak_master(wavs[0], run_dir / "master.wav")
-            st.caption("Master")
+            peak_master(mix, run_dir / "master.wav")
+            st.caption(f"Saved `master.wav` in `{run_dir}`.")
     if st.button("Restore previous project", key=f"undo_{run_dir.name}", type="tertiary"):
         if restore_project(run_dir):
             st.toast("Restored the previous project.")
@@ -364,21 +388,8 @@ def _render_studio_midi(run_dir: Path, studio: dict) -> None:
 
 
 def _render_studio_share(run_dir: Path) -> None:
-    share_col, session_col, lib_col = st.columns(3)
-    with share_col:
-        share = st.button("Share this song", key=f"share_{run_dir.name}", width="stretch")
-    with session_col:
-        session = st.button("Session code", key=f"session_{run_dir.name}", width="stretch")
     folder = str(st.session_state.get("library_folder") or "")
-    with lib_col:
-        to_library = bool(folder) and st.button(
-            "Save song to library folder", key=f"lib_save_{run_dir.name}", width="stretch"
-        )
-    if share:
-        st.caption(create_share(run_dir))
-    if session:
-        st.caption(save_session(run_dir))
-    if to_library:
+    if folder and st.button("Save song to library folder", key=f"lib_save_{run_dir.name}"):
         save_song_to_library(run_dir, Path(folder))
         st.caption("Saved into the library folder.")
 

@@ -1,7 +1,7 @@
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { progressFraction } from "./components/JobProgress";
+import { JobProgress, progressFraction } from "./components/JobProgress";
 import { useHeldVisible } from "./pending";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
@@ -88,5 +88,24 @@ describe("useHeldVisible", () => {
       vi.advanceTimersByTime(500);
     });
     expect(view.textContent).toBe("hidden");
+  });
+
+  it("renders visible percentage in JobProgress when percent is provided", async () => {
+    const view = await render(
+      <JobProgress
+        job={{
+          id: "j-1",
+          kind: "isolate",
+          status: "running",
+          stage: "separate",
+          message: "Working normally · chunk 9 of 20",
+          percent: 0.45,
+          error: null,
+          artifacts: {},
+        }}
+      />,
+    );
+    expect(view.textContent).toContain("45%");
+    expect(view.textContent).toContain("chunk 9 of 20");
   });
 });

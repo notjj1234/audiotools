@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -43,6 +46,26 @@ class ClipResult:
     si_sdr_lead: float | None = None
     si_sdr_rhythm: float | None = None
     forced_emit: bool | None = None
+
+
+_REPETITION_ENV = "ATT_LR_ALLOW_REPETITION"
+
+
+@contextmanager
+def _repetition_env(allow: bool) -> Iterator[None]:
+    """Set the repetition env var for one call. The engine re-reads ATT_LR_* itself."""
+    old = os.environ.get(_REPETITION_ENV)
+    if allow:
+        os.environ[_REPETITION_ENV] = "1"
+    else:
+        os.environ.pop(_REPETITION_ENV, None)
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(_REPETITION_ENV, None)
+        else:
+            os.environ[_REPETITION_ENV] = old
 
 
 def _load_manifest(path: Path) -> list[dict[str, Any]]:
@@ -121,6 +144,7 @@ def score_clip(
     work_dir: Path,
     use_basic_pitch: bool,
     emit_mode: str = "confident",
+    allow_repetition: bool = False,
 ) -> ClipResult:
     from audio_to_tab.lead_rhythm import LeadRhythmThresholds, split_lead_rhythm_guitar
 
@@ -132,7 +156,6 @@ def score_clip(
 
     out = work_dir / clip_id
     out.mkdir(parents=True, exist_ok=True)
-    thr = LeadRhythmThresholds.from_env()
 
     t0 = time.perf_counter()
     if not audio_path.exists():
@@ -159,14 +182,17 @@ def score_clip(
 
     vocals_raw = entry.get("vocals")
     vocals = _resolve_path(vocals_raw, clips_dir) if vocals_raw else None
-    extra, diag = split_lead_rhythm_guitar(
-        guitar,
-        out,
-        use_basic_pitch=use_basic_pitch,
-        thresholds=thr,
-        emit_mode=emit_mode,  # type: ignore[arg-type]
-        vocals_path=vocals if vocals is not None and vocals.exists() else None,
-    )
+    # A leftover ATT_LR_ALLOW_REPETITION must not reach the score: repetition is opt-in per run.
+    with _repetition_env(allow_repetition):
+        thr = LeadRhythmThresholds.from_env()
+        extra, diag = split_lead_rhythm_guitar(
+            guitar,
+            out,
+            use_basic_pitch=use_basic_pitch,
+            thresholds=thr,
+            emit_mode=emit_mode,  # type: ignore[arg-type]
+            vocals_path=vocals if vocals is not None and vocals.exists() else None,
+        )
     elapsed = time.perf_counter() - t0
     emitted = "lead_guitar" in extra and "rhythm_guitar" in extra
     label_ok = None
@@ -205,9 +231,15 @@ def score_clip(
     )
 
 
+def _is_centered_twin(r: ClipResult) -> bool:
+    return r.mix_type == "centered_overlap"
+
+
 def aggregate(results: list[ClipResult]) -> dict[str, Any]:
     emits = [r for r in results if r.emitted]
-    gt2 = [r for r in results if r.gt_parts == 2]
+    # A centered twin is one Guitar track by design, so keeping it whole is not a missed split.
+    gt2 = [r for r in results if r.gt_parts == 2 and not _is_centered_twin(r)]
+    twins = [r for r in results if _is_centered_twin(r)]
     gt_le1 = [r for r in results if r.gt_parts <= 1]
 
     split_precision = (
@@ -215,6 +247,9 @@ def aggregate(results: list[ClipResult]) -> dict[str, Any]:
     )
     split_recall = (
         sum(1 for r in gt2 if r.emitted) / len(gt2) if gt2 else None
+    )
+    centered_kept_whole = (
+        sum(1 for r in twins if not r.emitted) / len(twins) if twins else None
     )
     ambiguous_ok = (
         sum(1 for r in gt_le1 if not r.emitted) / len(gt_le1) if gt_le1 else None
@@ -239,7 +274,7 @@ def aggregate(results: list[ClipResult]) -> dict[str, Any]:
     for r in results:
         groups[r.mix_type].append(r)
     for mix, rows in groups.items():
-        g2 = [x for x in rows if x.gt_parts == 2]
+        g2 = [x for x in rows if x.gt_parts == 2 and not _is_centered_twin(x)]
         by_mix[mix] = {
             "n": len(rows),
             "emit_rate": sum(1 for x in rows if x.emitted) / len(rows) if rows else 0.0,
@@ -247,11 +282,14 @@ def aggregate(results: list[ClipResult]) -> dict[str, Any]:
                 sum(1 for x in g2 if x.emitted) / len(g2) if g2 else None
             ),
         }
+        if mix == "centered_overlap":
+            by_mix[mix]["centered_twins_kept_whole"] = centered_kept_whole
 
     return {
         "n": len(results),
         "split_precision": split_precision,
         "split_recall": split_recall,
+        "centered_twins_kept_whole": centered_kept_whole,
         "ambiguous_rate_on_gt_le1": ambiguous_ok,
         "label_correctness": label_correctness,
         "mean_si_sdr_when_gt": mean_si_sdr,
@@ -275,7 +313,8 @@ def write_results_md(
         "",
         f"- clips: **{summary['n']}**",
         f"- split precision (emit ∧ gt_parts=2): **{summary['split_precision']}**",
-        f"- split recall (gt_parts=2 ∧ emit): **{summary['split_recall']}**",
+        f"- split recall (gt_parts=2 ∧ not centered_overlap ∧ emit): **{summary['split_recall']}**",
+        f"- centered twins kept whole (centered_overlap ∧ not emit): **{summary['centered_twins_kept_whole']}**",
         f"- ambiguous/refuse rate on gt≤1: **{summary['ambiguous_rate_on_gt_le1']}**",
         f"- label correctness (when known): **{summary['label_correctness']}**",
         f"- mean SI-SDR (when gt_lead/rhythm wavs present): **{summary['mean_si_sdr_when_gt']}**",
@@ -316,8 +355,10 @@ def write_results_md(
             "",
             "Binary pass for a challenger post-process / second-stage model: listeners "
             "can tell lead from rhythm on **hard_pan** and **mild_pan** better than "
-            "today's DSP (prefer label correctness + SI-SDR + listening; always-emit "
-            "makes split_recall near 1.0 and is not a quality metric).",
+            "today's DSP. A person listening decides. Do not chase an SDR number: mean "
+            "SI-SDR is not a pass, and a high value on an emitted `centered_overlap` row "
+            "is still a failed gate. Any emit on `centered_overlap` fails the run. "
+            "Label correctness and always-emit recall are not quality metrics on their own.",
             "",
         ]
     )
@@ -352,9 +393,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--emit-mode",
-        choices=["confident", "best_effort"],
+        choices=["confident", "prefer_split", "best_effort"],
         default="confident",
         help="Lead/Rhythm emit policy (default: confident)",
+    )
+    parser.add_argument(
+        "--allow-repetition",
+        action="store_true",
+        help="Run the repetition mask on purpose (comfort-test clip 3); off by default",
     )
     parser.add_argument(
         "--note",
@@ -379,6 +425,7 @@ def main() -> None:
             work_dir=args.work_dir,
             use_basic_pitch=not args.no_basic_pitch,
             emit_mode=args.emit_mode,
+            allow_repetition=args.allow_repetition,
         )
         for e in entries
     ]

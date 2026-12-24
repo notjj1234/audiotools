@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import secrets
 import shutil
 import zipfile
 from pathlib import Path
@@ -15,7 +14,7 @@ from audio_to_tab.mixer import STEM_ORDER
 GENERATION_MESSAGE = "Generation needs a model that is not installed."
 VOICE_MESSAGE = "Voice conversion is not installed."
 _AUTHORS = {"Owner", "Listener"}
-_SKIP_ARTIFACTS = {"analysis", "tab", "source", "mix", "meta", "project"}
+_SKIP_ARTIFACTS = {"analysis", "tab", "source", "mix", "meta", "project", "debug_telemetry_bundle"}
 
 CATALOGUE_27: tuple[str, ...] = (
     *STEM_ORDER,
@@ -164,38 +163,6 @@ def restore_project(run: Path) -> bool:
         return False
     (Path(run) / "project.json").write_bytes(prev.read_bytes())
     return True
-
-
-def create_share(run: Path) -> str:
-    token = secrets.token_hex(8)
-    (Path(run) / "share.json").write_text(json.dumps({"token": token}), encoding="utf-8")
-    return token
-
-
-def open_share(root: Path, token: str) -> Path | None:
-    for path in Path(root).rglob("share.json"):
-        data = _read_json(path)
-        if data.get("token") == token:
-            return path.parent
-    return None
-
-
-def save_session(run: Path) -> str:
-    project = _read_json(Path(run) / "project.json")
-    code = secrets.token_hex(4)
-    (Path(run) / "session.json").write_text(
-        json.dumps({"code": code, "project": project}),
-        encoding="utf-8",
-    )
-    return code
-
-
-def load_session(root: Path, code: str) -> dict[str, Any] | None:
-    for path in Path(root).rglob("session.json"):
-        data = _read_json(path)
-        if data.get("code") == code and isinstance(data.get("project"), dict):
-            return data["project"]
-    return None
 
 
 def add_note(studio: dict[str, Any], author: str, text: str) -> dict[str, Any]:

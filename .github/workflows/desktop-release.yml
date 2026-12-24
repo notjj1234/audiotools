@@ -3,11 +3,15 @@
 # notary secrets, so every CI .pkg/.exe is unsigned.
 # Trigger: tag desktop-v* or workflow_dispatch.
 #
-# Four artifacts (not a universal binary):
+# Three artifacts (not a universal binary):
 #   - AudioTools-windows-x64-cpu-setup.exe    Windows 10/11 x64 CPU
 #   - AudioTools-windows-x64-cuda-setup.exe   Windows 10/11 x64 NVIDIA CUDA
 #   - AudioTools-macos-arm64-silicon.pkg              Apple Silicon
-#   - AudioTools-macos-x64-intel.pkg                Intel Mac (macos-15-intel; macos-13 is retired)
+#
+# No Intel Mac build: torchcodec, which torchaudio needs to read and write audio,
+# no longer ships for Intel Macs. The 0.1.6 Intel installer stays on its release.
+#
+# Each build installs the exact versions in packaging/locks/ with --no-deps.
 name: desktop-release
 
 on:
@@ -31,6 +35,9 @@ jobs:
     outputs:
       version: ${{ steps.read.outputs.version }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
       # Read the version out of the source rather than importing the package: this job
       # runs before any `pip install`, and __init__.py is just a docstring + __version__.
       - name: Read version
@@ -58,11 +65,6 @@ jobs:
           - os: macos-14
             artifact: AudioTools-macos-arm64-silicon.pkg
             arch: arm64
-            edition: cpu
-            torch: cpu
-          - os: macos-15-intel
-            artifact: AudioTools-macos-x64-intel.pkg
-            arch: x64
             edition: cpu
             torch: cpu
 
@@ -116,8 +118,9 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install -U pip
-          python -m pip install --upgrade "torch>=2.2,<2.14" "torchaudio>=2.2,<2.12"
-          python -m pip install -e ".[demucs,desktop,roformer,separator]"
+          python -m pip install --no-deps -r packaging/locks/windows-cpu.txt
+          python -m pip install --no-deps --upgrade yt-dlp
+          python -m pip install --no-deps -e .
           python -c "import torch; assert torch.version.cuda is None, torch.version.cuda; print('torch', torch.__version__, 'cuda', torch.version.cuda)"
 
       - name: Install CUDA Torch + app + PyInstaller (Windows)
@@ -125,16 +128,18 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install -U pip
-          python -m pip install --upgrade "torch>=2.2,<2.14" "torchaudio>=2.2,<2.12" --index-url https://download.pytorch.org/whl/cu126
-          python -m pip install "bs-roformer-infer>=0.1.5"
-          python -m pip install -e ".[demucs,desktop,separator]"
+          python -m pip install --no-deps -r packaging/locks/windows-cuda.txt
+          python -m pip install --no-deps --upgrade yt-dlp
+          python -m pip install --no-deps -e .
           python -c "import torch; assert torch.version.cuda is not None, torch.version.cuda; print('torch', torch.__version__, 'cuda', torch.version.cuda)"
 
       - name: Install app + PyInstaller (macOS)
         if: runner.os == 'macOS'
         run: |
           python -m pip install -U pip
-          python -m pip install -e ".[demucs,desktop,roformer,separator]"
+          python -m pip install --no-deps -r packaging/locks/macos-arm64.txt
+          python -m pip install --no-deps --upgrade yt-dlp
+          python -m pip install --no-deps -e .
 
       - name: Bundle ffmpeg
         run: python packaging/bundle_ffmpeg.py
@@ -175,6 +180,14 @@ jobs:
           print("ok", exe, ffmpeg[0], mixer[0], "edition", got)
           PY
 
+      - name: Confirm the built app opens
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            python packaging/check_app_opens.py dist/AudioTools/AudioTools.exe
+          else
+            python packaging/check_app_opens.py dist/AudioTools/AudioTools
+          fi
+
       - name: Confirm macOS binary architecture
         if: runner.os == 'macOS'
         run: |
@@ -182,8 +195,6 @@ jobs:
           echo "lipo archs: $archs"
           if [ "${{ matrix.arch }}" = "arm64" ]; then
             echo "$archs" | grep -qw arm64
-          else
-            echo "$archs" | grep -Ewq 'x86_64'
           fi
 
       - name: Install Inno Setup (Windows)
@@ -232,7 +243,8 @@ jobs:
           retention-days: 14
 
   release:
-    needs: build
+    # version: the notes name this release's own files.
+    needs: [version, build]
     if: startsWith(github.ref, 'refs/tags/desktop-v')
     runs-on: ubuntu-latest
     steps:
@@ -248,15 +260,15 @@ jobs:
           generate_release_notes: true
           files: release-assets/**/*
           body: |
-            **0.1.6** desktop demo — Audio Isolation runs on your computer. The onedir freeze is not obfuscated; it ships no hosted-site code, `.env`, or cloud credentials. CI builds are **unsigned** — expect the "unknown developer" Gatekeeper warning on macOS and SmartScreen on Windows.
+            **${{ needs.version.outputs.version }}** desktop demo — Audio Isolation runs on your computer. The onedir freeze is not obfuscated; it ships no hosted-site code, `.env`, or cloud credentials. CI builds are **unsigned** — expect the "unknown developer" Gatekeeper warning on macOS and SmartScreen on Windows.
 
             Pick **one** file for your machine (not a universal installer). Windows testers pick CPU **or** NVIDIA (or install both side by side):
 
-            - **Windows 10 / 11 (x64) CPU:** `AudioTools-0.1.6-windows-x64-cpu-setup.exe` (~300 MB class). Default for machines without an NVIDIA GPU.
-            - **Windows 10 / 11 (x64) NVIDIA CUDA:** `AudioTools-0.1.6-windows-x64-cuda-setup.exe` (large). Isolation is faster on an NVIDIA GPU + drivers. Same app, separate Start Menu name so it can sit beside the CPU edition.
+            - **Windows 10 / 11 (x64) CPU:** `AudioTools-${{ needs.version.outputs.version }}-windows-x64-cpu-setup.exe` (~300 MB class). Default for machines without an NVIDIA GPU.
+            - **Windows 10 / 11 (x64) NVIDIA CUDA:** `AudioTools-${{ needs.version.outputs.version }}-windows-x64-cuda-setup.exe` (large). Isolation is faster on an NVIDIA GPU + drivers. Same app, separate Start Menu name so it can sit beside the CPU edition.
             - Both are **64-bit only** (not 32-bit Windows 10, not native ARM). SmartScreen: More info → Run anyway. Needs [WebView2](https://go.microsoft.com/fwlink/p/?LinkId=2124703) (built into Windows 11 and recent Windows 10).
-            - **Apple Silicon Mac (M1–M4):** `AudioTools-0.1.6-macos-arm64-silicon.pkg` — macOS 12+. Isolation runs on **CPU**.
-            - **Intel Mac:** `AudioTools-0.1.6-macos-x64-intel.pkg` — same install steps. Isolation runs on **CPU**.
+            - **Apple Silicon Mac (M1–M4):** `AudioTools-${{ needs.version.outputs.version }}-macos-arm64-silicon.pkg` — macOS 12+. Isolation runs on **CPU**.
+            - **Intel Mac:** no new build. The last Intel installer is on the 0.1.6 release.
 
             First launch downloads Demucs weights (needs internet once; Windows CPU and NVIDIA editions share `%LOCALAPPDATA%\AudioTools\models`). Prefer 16 GB RAM; on 8 GB use a short clip (≤90 s) and leave speed on **Auto** (or **Faster**).
 

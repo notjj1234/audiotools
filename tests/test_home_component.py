@@ -56,3 +56,12 @@ def test_home_recents_art_youtube_thumb_or_token_motif():
     css = (root / "src" / "style.css").read_text(encoding="utf-8")
     assert ".art-signal" in css
     assert ".art-thumb" in css
+
+
+def test_home_shows_a_setlist_created_after_the_page_loaded():
+    """Home read the app's chosen setlist once, so a new one looked like nothing happened."""
+    src = (
+        Path(__file__).resolve().parents[1] / "ui/home_component/frontend/src/main.ts"
+    ).read_text(encoding="utf-8")
+    assert 'if ((props.activeSetlist || "") !== serverSetlistId) {' in src
+    assert "activeSetlistReady" not in src

@@ -521,3 +521,23 @@ def test_normalize_audio_temp_output_is_caller_owned(tmp_path, monkeypatch):
     # by no longer held by the engine's mkstemp FD.
     assert list(work.glob("audio_norm_*")) == [out]
     out.unlink()
+
+
+def test_youtube_errors_are_short_and_plain():
+    from audio_to_tab.ingest import _short_youtube_detail, _user_facing_youtube_error
+
+    offline = Exception(
+        "ERROR: Unable to download API page: HTTPSConnection(host='www.youtube.com', port=443): "
+        "Failed to establish a new connection: [Errno 8] nodename nor servname provided "
+        "(caused by NewConnectionError('x'))"
+    )
+    assert _short_youtube_detail(offline) == ""
+    message = str(_user_facing_youtube_error(offline))
+    assert "internet connection" in message
+    assert "HTTPSConnection" not in message and "public videos" not in message
+
+    private = Exception("\x1b[0;31mERROR:\x1b[0m [youtube] abc123def45: Private video. Sign in " + "x" * 400)
+    detail = _short_youtube_detail(private)
+    assert detail.startswith("Private video.")
+    assert len(detail) <= 160
+    assert "Private video." in str(_user_facing_youtube_error(private))

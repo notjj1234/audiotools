@@ -228,11 +228,13 @@ macOS (this repo’s Makefile targets):
 ```bash
 python3.11 -m venv .venv-desktop
 source .venv-desktop/bin/activate
-pip install -e ".[demucs,desktop,roformer,separator]"
+python -m pip install --no-deps -r packaging/locks/macos-arm64.txt
+python -m pip install --no-deps --upgrade yt-dlp
+python -m pip install --no-deps -e .
 make mixer-build          # if frontend/build is missing
 make desktop-bundle-ffmpeg
 make desktop-build
-make desktop-pkg          # writes ~/Downloads/AudioTools-*-macos-arm64-silicon.pkg or *-macos-x64-intel.pkg
+make desktop-pkg          # writes ~/Downloads/AudioTools-*-macos-arm64-silicon.pkg
 # Version in filename: AUDIO_TOOLS_VERSION=0.1.6 make desktop-pkg
 # Maintainer fallback disk image: make desktop-dmg
 ```
@@ -243,8 +245,9 @@ Windows (PowerShell, x64 machine — needs [Inno Setup](https://jrsoftware.org/i
 # CPU edition (~300 MB class)
 py -3.11 -m venv .venv-desktop-cpu
 .\.venv-desktop-cpu\Scripts\Activate.ps1
-python -m pip install --upgrade torch torchaudio
-pip install -e ".[demucs,desktop,roformer,separator]"
+python -m pip install --no-deps -r packaging/locks/windows-cpu.txt
+python -m pip install --no-deps --upgrade yt-dlp
+python -m pip install --no-deps -e .
 .\scripts\dev.ps1 mixer-build
 python packaging/bundle_ffmpeg.py
 $env:AUDIO_TOOLS_EDITION = "cpu"
@@ -254,9 +257,10 @@ powershell -ExecutionPolicy Bypass -File packaging/make_windows_installer.ps1 -F
 # NVIDIA edition (large CUDA freeze) — separate venv
 py -3.11 -m venv .venv-desktop
 .\.venv-desktop\Scripts\Activate.ps1
-python -m pip install --upgrade torch torchaudio --index-url https://download.pytorch.org/whl/cu126
-pip install "bs-roformer-infer>=0.1.5"
-pip install -e ".[demucs,desktop,separator]"
+python -m pip install --upgrade pip
+python -m pip install --no-deps -r packaging/locks/windows-cuda.txt
+python -m pip install --no-deps --upgrade yt-dlp
+python -m pip install --no-deps -e .
 .\scripts\dev.ps1 mixer-build
 python packaging/bundle_ffmpeg.py
 $env:AUDIO_TOOLS_EDITION = "cuda"
@@ -266,4 +270,4 @@ powershell -ExecutionPolicy Bypass -File packaging/make_windows_installer.ps1 -F
 
 Writes `%USERPROFILE%\Downloads\AudioTools-0.1.6-windows-x64-cpu-setup.exe` and `AudioTools-0.1.6-windows-x64-cuda-setup.exe`. Version is read from `audio_to_tab.__version__` unless you pass `-AppVersion`.
 
-CI: tag `desktop-v*` or run **desktop-release** via `workflow_dispatch`. Intel Mac job uses `macos-15-intel` (`macos-13` is retired).
+CI: tag `desktop-v*` or run **desktop-release** via `workflow_dispatch`. There is no Intel Mac job any more: torchcodec no longer ships for Intel Macs. Each job installs `packaging/locks/<platform>.txt` with `--no-deps`.

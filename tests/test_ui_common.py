@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import ui.common as common
 
@@ -135,3 +136,20 @@ def test_rename_run_title_missing_run_returns_false(tmp_path):
     assert common.rename_run_title(tmp_path / "nope", "X") is False
     assert common.rename_run_title(None, "X") is False
 
+
+
+def test_one_damaged_song_does_not_hide_the_rest(tmp_path, monkeypatch):
+    import ui.common as common
+
+    monkeypatch.setattr(common, "DATA_DIR", tmp_path)
+    for name, text in (
+        ("good", '{"page": "isolate", "created_at": 5}'),
+        ("list", "[]"),
+        ("null", '{"page": "isolate", "created_at": null}'),
+        ("text", '{"page": "isolate", "created_at": "soon"}'),
+    ):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "meta.json").write_text(text, encoding="utf-8")
+    names = [Path(row["run_dir"]).name for row in common.list_recent_runs("isolate")]
+    assert names[0] == "good"
+    assert sorted(names) == ["good", "null", "text"]

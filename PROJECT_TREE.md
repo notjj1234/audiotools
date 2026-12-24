@@ -56,7 +56,7 @@ The **Tab PDF path (`pipeline.py`) and the Isolate path (`isolate.py`)** are bot
 | Live mixer (website) | `web/src/mixer/engine.ts`, `web/src/mixer/pan.ts`, `web/src/components/StemMixer.tsx` — same wake/background-play policy as desktop; Media Session + `keepPlaying` across blur (blur is not Pause). Pan uses the same law as desktop `pan.ts`. No picture. Tests: `web/src/mixer/engine.test.ts`, `web/src/mixer/pan.test.ts` |
 | Metronome click stem | `src/audio_to_tab/metronome.py` (adaptive tempo curve + local `beat_track`; `click_times_1x` / optional `bpm_curve` diagnostics; rebake). Desktop attach/wiring: `ui/pages/isolate.py`. Live options: mixer `metronomeClicks.ts`. Tests: `tests/test_metronome.py` |
 | YouTube ingest | `src/audio_to_tab/ingest.py` (shared: `download_youtube_audio`, `download_youtube_preview_video`, `search_youtube_videos`, `is_youtube_url`, `format_youtube_duration`). Surfaces: `ui/pages/isolate.py`, `ui/pages/youtube_audio.py`, `ui/pages/tab_pdf.py`. Hosted SPA has **no** YouTube UI. `POST /v1/jobs` accepts `youtube_url` only if `allow_youtube` (`backend/config.py`, `backend/main.py`); default off. `POST /v1/isolate/jobs` is upload-based. Tests: `tests/test_ingest.py` |
-| YouTube to MP3 (desktop) | **Save file only** (not separate/mix). `ui/pages/youtube_audio.py` (paste/search → format → native folder save). Export: `ui/desktop_export.py` (`EXPORT_FORMATS`, `choose_export_dir`, `export_mix_to_folder`, `open_path_in_os`). Caveats: picker may sit behind pywebview; Linux needs zenity; overwrite same name; auto-reveal folder. Nav: `ui/app.py`. Freeze: `packaging/audio_tools.spec` (`ui.pages.youtube_audio`). Tester copy: `DESKTOP.md`. Tests: `tests/test_ui_pages.py`, nav order in `tests/test_desktop_paths.py` |
+| YouTube to MP3 (desktop) | **Save file only** (not separate/mix). `ui/pages/youtube_audio.py` (paste/search → format → native folder save). Export: `ui/desktop_export.py` (`EXPORT_FORMATS`, `choose_export_dir`, `export_mix_to_folder`, `open_path_in_os`). Caveats: picker may sit behind pywebview; Linux needs zenity; a taken name saves as "Song (2)"; auto-reveal folder. Nav: `ui/app.py`. Freeze: `packaging/audio_tools.spec` (`ui.pages.youtube_audio`). Tester copy: `DESKTOP.md`. Tests: `tests/test_ui_pages.py`, nav order in `tests/test_desktop_paths.py` |
 | Isolate job queue (desktop) | `ui/isolate_jobs.py` (serial worker, status on disk, `requeue_job`), queue UI in `ui/pages/isolate.py`. Notifications: `ui/desktop_notify.py`. Export/download: `ui/desktop_export.py` |
 | Isolate jobs (API/worker) | `backend/jobs/manager.py`, `backend/jobs/runner.py` (`separate_stems`), `backend/worker.py`, `POST /v1/jobs` and `POST /v1/isolate/jobs` in `backend/main.py`. Single-flight: `backend/jobs/single_flight.py` |
 | Tab PDF | Engine: `src/audio_to_tab/pipeline.py` (model/refine/debleed/restore), `transcribe.py`, `tab_generate.py`, `pdf_render.py`. Desktop: `ui/pages/tab_pdf.py` (Lite hides engine/advanced; Pro exposes them). Website: `web/src/pages/TabPage.tsx` + tab job in `backend/jobs/runner.py` |
@@ -64,7 +64,7 @@ The **Tab PDF path (`pipeline.py`) and the Isolate path (`isolate.py`)** are bot
 | CI (pytest / ruff) | `.github/workflows/ci.yml` (push/PR). Distinct from desktop release packaging. |
 | Agent / planning docs | `AGENTS.md` (agent rules), `PLANNING.md` (planning notes), `docs/issues.md` (I-xxx history), `docs/ui-issues.md` (I-600+ UI register; many rows are `implemented-in-code` history — verify code before treating as open gaps) |
 | Moises mixer research | `docs/research/moises/REFERENCE.md` (agent handoff) + `docs/research/moises/UI-UX-STRIP.md` (macOS 2.1.0 observed layout inventory; Replicate/Adapt/Skip) + `docs/research/moises/FULL-TEARDOWN.md` (byte-level deep pass: shell vs hosted studio, tab system, IPC, capture/plugin stacks) + `docs/research/moises/COMPETITIVE-INSPIRATION-PLAN.md` (build authority: priority, interaction, design constraints). Same notes split in that folder: `README.md`, `mixer-ux.md`, `architecture.md`, `gaps-vs-audio-tools.md`, `evidence-index.md`. Static REA on Moises.app; strip is 2.1.0. No Moises source. |
-| Tests for isolation / guitar / desktop UX | `tests/test_isolate.py`, `test_isolate_jobs.py`, `test_isolate_state.py`, `test_global_loading.py`, `test_hardware.py`, `test_scnet.py`, `test_guitar_ft_weights.py`, `test_guitar_backups.py`, `test_guitar_fixup.py`, `test_guitar_improvements.py`, `test_pipeline_guitar.py`, `test_ingest.py`, `test_mixer.py`, `test_metronome.py`, `test_stem_mixer_component.py`, `test_region_picker_component.py`, `test_mix_tabs_component.py`, `test_ui_pages.py`, `test_cli_smoke.py` |
+| Tests for isolation / guitar / desktop UX | `tests/test_isolate.py`, `test_isolate_jobs.py`, `test_isolate_state.py`, `test_global_loading.py`, `test_hardware.py`, `test_scnet.py`, `test_guitar_ft_weights.py`, `test_guitar_backups.py`, `test_guitar_fixup.py`, `test_guitar_improvements.py`, `test_pipeline_guitar.py`, `test_melband_refine.py`, `test_ingest.py`, `test_mixer.py`, `test_metronome.py`, `test_stem_mixer_component.py`, `test_region_picker_component.py`, `test_mix_tabs_component.py`, `test_ui_pages.py`, `test_cli_smoke.py` |
 
 Lead/rhythm split (`src/audio_to_tab/lead_rhythm.py`) is **opt-in, never the default**. It needs only a guitar stem (any engine but 4-stem / karaoke) and tries, in order: temporal "who plays when" (pYIN single-note confidence, chroma, register, bends, vocal silence from the vocal stem), then per-bin stereo masks (left/right, centered/wide). A high-versus-low cut is computed and then withheld (`reason_code=register_withheld`); it is not labeled Lead and Rhythm. A repetition mask (`src/audio_to_tab/repetition_mask.py`) runs only when `ATT_LR_ALLOW_REPETITION=1`. Stems are stereo and full-length. When it isn't confident, it keeps one Guitar stem and writes `reason_code` + `user_message` to `guitar_split_diagnostics.json`. Desktop: Lite/Pro checkbox (`ui/isolate_state.py` `lead_rhythm_supported`), mixer message + Lead+Rhythm/One-Guitar switch + "Split guitar" on finished songs (`ui/pages/isolate.py` `_render_guitar_split_controls`, `ui/guitar_fixup.py` `split_mixer_guitar_lead_rhythm`, `ui/common.py` `update_run_artifacts`). Website: `web/src/leadRhythm.ts` + `IsolatePage.tsx`. Listen test: `eval/lead_rhythm/README.md`. Register: `docs/ui-issues.md` I-624–I-626.
 
@@ -80,7 +80,7 @@ Lead/rhythm split (`src/audio_to_tab/lead_rhythm.py`) is **opt-in, never the def
 - `Dockerfile.web` — SPA build + Caddy.
 - `docker-compose.yml` — hosted stack: Caddy, API, worker, Postgres, Redis, MinIO.
 - `docker-compose.lite.yml` — single API, sqlite, local disk (no worker/Postgres/Redis/MinIO).
-- `Caddyfile` — TLS; `/v1/*` → api:8000; SPA from `/srv`.
+- `Caddyfile` — TLS; `/v1/*` → api:8000; SPA from `/srv`; zstd/gzip; `Cache-Control` immutable for `/assets/*`, 30 days for `/fonts/*`, `no-cache` for index/SPA routes.
 - `README.md` — project overview.
 - `CONTRIBUTING.md` — setup, labels (`good first issue` / `help wanted`), PR checklist for outside contributors.
 - `AGENTS.md` — agent rules (venv, commands, what not to commit). Read with this file.
@@ -155,6 +155,7 @@ Desktop Streamlit only.
 - `pages/tab_pdf.py` — Tab PDF demo page. Lite: simpler convert path (hides engine/advanced). Pro: guitar refine, guitar-ft, low-end restore, sub-bass de-bleed, Advanced transcription. Upload cap caption from `ui/common.py` (`max_upload_caption`).
 - `pages/__init__.py` — empty package marker.
 - `guitar_fixup.py` — post-separation guitar stem fix-up for the mix-tab Mixer (low-end recovery, pre/refined switch, diagnostics).
+- `update_check.py` — daily "newer version" check against GitHub releases; installed app only, off switch in Settings.
 - `isolate_jobs.py` — serial Demucs/RoFormer worker; job status JSON under app data dir; `requeue_job`, `separation_in_progress`, `format_job_error`; `video_offset_sec_for_run` (region start for mixer picture sync). Pipeline stages include `analysis` (`analysis.json` + `analysis_diagnostics.json` + meta summary) and `tab` (`tab/`); both are warnings, not job failures. `analyse_existing_run` is the Home repair action for older runs. Disk hygiene: succeeded jobs drop `checkpoint/` (`_prune_checkpoint`; paused/failed keep it), `reclaim_checkpoints` (Settings), `forget_jobs_for_run` (Home delete; region offsets kept in `isolate_jobs/video_offsets.json`). Trash purge is in `ui/library_song.py`; log rotation (`_rotate_log`) in `packaging/launcher.py`. `sweep_storage` (once per launch from Home, and after each job) removes unreferenced upload copies older than 7 days and trims `region_previews/` (1 day / 200 MB).
 - `project.py` — mutable per-run player state in `project.json` (mixer volumes/pan/mute/solo/master, rate/semitones/loop/count-in, relative analysis/tab paths). `load_project` / `save_project` (atomic, write-on-change), `seed_mixer`, `update_from_mixer`, `load_analysis_for_run`, `load_tab_for_run`.
 - `isolate_state.py` — Lite outcome cards, Pro track options, progress stages, UI mode helpers (`is_pro_mode`, persist settings), failed-strip TTL/dismiss, guitar selection (`prefer_roformer` for Lite CPU-only hosts), Home/mix shell tab helpers, mixer picture helpers (`mixer_youtube_video_id`, `mixer_local_video_path`, `prefer_local_mixer_picture`).
@@ -171,6 +172,10 @@ Desktop Streamlit only.
 - `stem_mixer_component/frontend/src/analysis.ts` — pure practice helpers (chord/section/lyric/measure selection, loop helpers, chord-shape/diagram geometry).
 - `stem_mixer_component/frontend/src/pan.ts` — equal-power pan law (−100..100). Same text as `web/src/mixer/pan.ts`. The Python export uses the same matrix (`audio_to_tab.mixer.pan_matrix`).
 - `stem_mixer_component/frontend/src/metronomeClicks.ts` — click synthesis / rate / peaks (parity with Python metronome render).
+- `stem_mixer_component/frontend/src/audioRate.ts` — WAV header sample rate, `newAudioContext(rate)`, `preferStemRate(ua)`: on Chromium/WebView2 the mixer decodes at the stems' rate (~1.5 s faster for six stems); WebKit keeps the device rate (cheaper playback).
+- `stem_mixer_component/frontend/src/decodeCache.ts` — decoded stems kept in the top window across mixer remounts (budget: `mixer_decode_cache_mb` in `isolate_state.py`, off below 12 GB RAM). Store only top-window-realm objects.
+- `stem_mixer_component/frontend/src/fetchAhead.ts` — fetches the next stem while the current one decodes.
+- `stem_mixer_component/frontend/src/miniPlayer.ts` — Play/pause, five-second skips, time and seek pinned to the window while the mixer's own are scrolled away.
 - `stem_mixer_component/frontend/src/style.css` — mixer styles (metro toolbar, video frame, `--stem-wave-height`).
 - `stem_mixer_component/frontend/src/vite-env.d.ts` — Vite typings for the mixer iframe.
 - `stem_mixer_component/frontend/package.json`, `package-lock.json`, `vite.config.ts`, `tsconfig.json`, `index.html` — Vite build for the iframe.
@@ -255,6 +260,8 @@ Desktop freeze + installers. How-to: `DESKTOP.md`.
 
 - `launcher.py` — native window over local Streamlit (dev or frozen).
 - `audio_tools.spec` — PyInstaller onedir (hiddenimports include `ui.pages.isolate`, `ui.pages.youtube_audio`, `ui.pages.tab_pdf`).
+- `check_app_opens.py` — start a built app's server and load every page (release CI; throwaway home folder).
+- `locks/` — exact versions for each release build (Apple Silicon, Windows CPU, Windows NVIDIA); installed with `--no-deps`. No TensorFlow.
 - `bundle_ffmpeg.py` — download ffmpeg into `packaging/ffmpeg/` (gitignored binaries).
 - `macos_signing.py` — Developer ID + notarization helpers.
 - `make_app.sh` — wrap onedir → `AudioTools.app`.
@@ -281,6 +288,7 @@ Desktop freeze + installers. How-to: `DESKTOP.md`.
 - `test_guitar_improvements.py` — spectral bleed gate, adaptive fold gain, guitar ensemble.
 - `test_guitar_ft_weights.py` — guitar-ft weights SHA256 / download helpers.
 - `test_guitar_backups.py` — guitar pre-refine vs refined variants.
+- `test_melband_refine.py` — MelBand guitar refine loads the becruily checkpoint instead of a None model.
 - `test_guitar_fixup.py` — `ui/guitar_fixup.py` low-end recovery + variant switch.
 - `test_pipeline_guitar.py` — tab pipeline guitar options (model/refine/debleed/restore).
 - `test_cli_smoke.py` — five CLI entrypoints + `pyproject` scripts.
@@ -309,6 +317,8 @@ Desktop freeze + installers. How-to: `DESKTOP.md`.
 - `test_macos_signing.py` — signing helpers (no codesign I/O).
 - `test_api.py` — FastAPI smoke (incl. guitar option fields).
 - `test_web_security.py` — auth, CORS, upload caps.
+- `test_web_static_caching.py` — Caddy cache headers and SPA font preloads.
+- `test_page_stability.py` — nothing moves, flashes or remounts while a page or the mixer mounts.
 - `test_capabilities.py` — hosted processing-mode API (not desktop Lite UI).
 - `test_single_flight.py` — API job gate.
 - `test_lead_rhythm.py` — lead/rhythm post-process.

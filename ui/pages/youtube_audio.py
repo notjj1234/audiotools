@@ -57,6 +57,10 @@ YT_AUDIO_ERROR_KEY = "yt_audio_error"
 YT_AUDIO_SUCCESS_KEY = "yt_audio_success"
 YT_AUDIO_DOWNLOADING_KEY = "yt_audio_downloading"
 YT_AUDIO_FLASH_KEY = "yt_audio_flash"
+YT_AUDIO_SEARCH_PENDING_KEY = "yt_audio_search_pending"
+# The search result picked with Use. Downloaded on the next run, once every
+# button has been drawn disabled.
+YT_AUDIO_PICK_PENDING_KEY = "yt_audio_pick_pending"
 
 _DEFAULT_FMT = "mp3"
 _PICKER_CANCEL_COPY = "Folder picker was cancelled or is not available."
@@ -122,6 +126,22 @@ def _clear_search_results() -> None:
     st.session_state.pop(YT_AUDIO_SEARCH_HITS_KEY, None)
     st.session_state.pop(YT_AUDIO_SEARCH_ERROR_KEY, None)
     st.session_state[YT_AUDIO_SEARCH_PAGE_KEY] = 1
+
+
+def _looks_like_link(text: str) -> bool:
+    """A link has no spaces and a dot or slash; a song title usually has spaces."""
+    return " " not in text and ("." in text or "/" in text)
+
+
+def _search_typed_words() -> None:
+    """Words typed into the link box search for them instead of failing as a link."""
+    text = str(st.session_state.get(YT_AUDIO_URL_KEY) or "").strip()
+    if not text or _looks_like_link(text):
+        return
+    st.session_state[YT_AUDIO_URL_KEY] = ""
+    st.session_state[YT_AUDIO_SEARCH_QUERY_KEY] = text
+    st.session_state[YT_AUDIO_SEARCH_PENDING_KEY] = text
+    st.session_state[YT_AUDIO_SEARCH_OPEN_KEY] = True
 
 
 def _run_search(query: str, *, page: int) -> None:
@@ -217,11 +237,14 @@ def _youtube_search_dialog() -> None:
     downloading_title = st.session_state.get(YT_AUDIO_DOWNLOADING_KEY)
     if downloading_title:
         st.info(f"Downloading **{downloading_title}**…")
+    pending = st.session_state.get(YT_AUDIO_PICK_PENDING_KEY)
+    if not isinstance(pending, dict) or not pending.get("url"):
+        pending = None
     page = normalize_page(st.session_state.get(YT_AUDIO_SEARCH_PAGE_KEY, 1))
     hits_state = st.session_state.get(YT_AUDIO_SEARCH_HITS_KEY) or []
     if not isinstance(hits_state, list):
         hits_state = []
-    busy = bool(downloading_title)
+    busy = bool(downloading_title) or pending is not None
     if hits_state:
         # Close lives in the dialog's X; Clear only matters once there are results.
         head = st.columns([5, 1], vertical_alignment="center")
@@ -268,25 +291,14 @@ def _youtube_search_dialog() -> None:
                     width="stretch",
                     help="Download this track and prepare to save it to a folder.",
                 ):
-                    _queue_url(url)
+                    st.session_state[YT_AUDIO_PICK_PENDING_KEY] = {"url": url, "title": title}
                     st.session_state.pop(YT_AUDIO_SEARCH_ERROR_KEY, None)
-                    # Download to staging so main page can save directly
-                    with st.status(f'Downloading "{title}"…', expanded=True) as status:
-                        st.write("Fetching audio from YouTube. This can take a minute.")
-                        path, err = _download_wav(url, title=title)
-                        if err:
-                            status.update(label="Download failed", state="error")
-                            st.session_state[YT_AUDIO_SEARCH_ERROR_KEY] = err
-                        else:
-                            status.update(
-                                label=f"Ready: {Path(path).stem}",
-                                state="complete",
-                            )
-                            st.session_state[YT_AUDIO_FLASH_KEY] = (
-                                f"Downloaded **{title}**. Click **Save to folder**."
-                            )
-                    _close_search_dialog()
                     st.rerun()
+            # Under the row, not in the button's column, so the button stays put.
+            if pending is not None and pending.get("url") == url:
+                st.caption(
+                    f'Downloading "{title}"… This can take a minute.'
+                )
     if hits_state or page > 1:
         nav = st.columns([1, 2, 1], vertical_alignment="center")
         with nav[0]:
@@ -317,6 +329,27 @@ def _youtube_search_dialog() -> None:
                     page=page + 1,
                 )
                 st.rerun()
+    if pending is not None:
+        _download_pick(pending)
+
+
+def _download_pick(pending: dict) -> None:
+    """Download the picked result. Runs last, after every button is drawn disabled:
+    a click during a download used to restart the page in the middle of it."""
+    st.session_state.pop(YT_AUDIO_PICK_PENDING_KEY, None)
+    url = str(pending.get("url") or "")
+    title = str(pending.get("title") or "Untitled")
+    _queue_url(url)
+    _, err = _download_wav(url, title=title)
+    if err:
+        st.session_state[YT_AUDIO_SEARCH_ERROR_KEY] = err
+        st.rerun()
+    st.session_state[YT_AUDIO_FLASH_KEY] = (
+        f"**{title}** is ready. Click **Save to folder** to keep it."
+    )
+    _close_search_dialog()
+    st.rerun()
+
 
 def _run_save_flow(url: str, fmt: str, *, already_staged: Path | None) -> None:
     """Download if needed, then native folder picker, then convert."""
@@ -372,7 +405,7 @@ def main() -> None:
         "Download audio from a public YouTube link and save it to a folder "
         "(MP3 by default; WAV/FLAC/etc. also available). "
         "This page does not separate stems — use Audio Isolation for that. "
-        f"If the folder window is hidden, {switch_keys}. Saving overwrites a same-named file."
+        f"If the folder window is hidden, {switch_keys}."
     ) if pro else None
     st.title(
         "YouTube to MP3",
@@ -382,10 +415,8 @@ def main() -> None:
     st.caption(YOUTUBE_DISCLAIMER)
     # Always visible (Lite has no title help) — product boundary + picker friction.
     st.caption(
-        "Saves audio to a folder only — it does not separate stems "
-        "(use **Audio Isolation** for that). "
-        f"If the folder window is hidden, {switch_keys}. "
-        "Saving overwrites a same-named file."
+        "Saves the sound to a folder. To split a song into tracks, use **Audio Isolation**. "
+        f"If the folder window is hidden, press {switch_keys}."
     )
 
     _apply_pending_url()
@@ -397,7 +428,8 @@ def main() -> None:
         youtube_url = st.text_input(
             "YouTube URL",
             key=YT_AUDIO_URL_KEY,
-            placeholder="https://www.youtube.com/watch?v=…",
+            placeholder="Paste a YouTube link, or type a song to search",
+            on_change=_search_typed_words,
         )
     with url_row[1]:
         if st.button(
@@ -409,6 +441,8 @@ def main() -> None:
         ):
             st.session_state[YT_AUDIO_SEARCH_OPEN_KEY] = True
             st.rerun()
+    if pending := st.session_state.pop(YT_AUDIO_SEARCH_PENDING_KEY, None):
+        _run_search(pending, page=1)
     if st.session_state.get(YT_AUDIO_SEARCH_OPEN_KEY):
         _youtube_search_dialog()
 

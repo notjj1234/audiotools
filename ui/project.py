@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +54,7 @@ def default_project(
         "analysis": DEFAULT_ANALYSIS,
         "tab": DEFAULT_TAB,
         "stem_trims": {},
+        "edits": {},
     }
 
 
@@ -134,7 +137,49 @@ def _normalise(raw: dict[str, Any], *, now: float | None = None) -> dict[str, An
         "analysis": str(raw.get("analysis") or DEFAULT_ANALYSIS),
         "tab": str(raw.get("tab") or DEFAULT_TAB),
         "stem_trims": _coerce_trims(raw.get("stem_trims")),
+        "edits": _coerce_edits(raw.get("edits")),
     }
+
+
+EDIT_GROUPS = ("chords", "sections", "lyrics", "tab")
+_MAX_EDIT_CHARS = 4000
+_EDIT_TIME = re.compile(r"\d{1,6}\.\d{3}")
+
+
+def edit_key(start: float) -> str:
+    """How an edit names its chord, section, line or measure: where it starts.
+
+    A start time still finds the right one after the song is analysed again; a
+    position in the list would not. Half rounds up, as JavaScript's toFixed does.
+    """
+    return str(Decimal(start).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
+
+
+def _coerce_edits(raw: Any) -> dict[str, dict[str, str]]:
+    edits: dict[str, dict[str, str]] = {}
+    for group in EDIT_GROUPS:
+        kept = {
+            key: text
+            for key, text in _dict(_dict(raw).get(group)).items()
+            if isinstance(key, str)
+            and _EDIT_TIME.fullmatch(key)
+            and isinstance(text, str)
+            and 0 < len(text) <= _MAX_EDIT_CHARS
+        }
+        if kept:
+            edits[group] = kept
+    return edits
+
+
+def apply_chord_edits(chords: list[Any], edits: dict[str, Any] | None) -> list[Any]:
+    """``chords`` with the user's own chord names, for anything made from them."""
+    names = _dict(_dict(edits).get("chords"))
+    edited: list[Any] = []
+    for chord in chords:
+        start = _finite(chord.get("start"), math.nan) if isinstance(chord, dict) else math.nan
+        name = names.get(edit_key(start)) if math.isfinite(start) else None
+        edited.append({**chord, "symbol": name} if name else chord)
+    return edited
 
 
 def _coerce_trims(raw: Any) -> dict[str, dict[str, float]]:
@@ -199,6 +244,7 @@ def _content(project: dict[str, Any]) -> str:
         "analysis": project.get("analysis", DEFAULT_ANALYSIS),
         "tab": project.get("tab", DEFAULT_TAB),
         "stem_trims": project.get("stem_trims", {}),
+        "edits": project.get("edits", {}),
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -256,6 +302,8 @@ def update_from_mixer(
         practice["loop"] = _loop(mixer_state.get("loop"))
     if "countInBars" in mixer_state:
         practice["countInBars"] = mixer_state.get("countInBars")
+    if "practiceEdits" in mixer_state:
+        project["edits"] = _coerce_edits(mixer_state.get("practiceEdits"))
     project["mixer"] = _coerce_mixer(mixer)
     project["practice"] = _coerce_practice(practice)
     project["updated_at"] = _now()

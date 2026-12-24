@@ -79,11 +79,11 @@ ThemePreset(
     ),
     ThemePreset(
         id='tyrian',
-        label='Tyrian',
-        description='Dark Tyrian blue and yellow-orange',
+        label='Studio Dark',
+        description='Apple Studio Dark neutral surfaces with warm studio amber signal',
         accent_id='tyrian',
         is_colorblind_safe=False,
-        preview={'primary': '#f6ad49', 'secondary': '#192542', 'bg': '#192542', 'text': '#f6ad49'},
+        preview={'primary': '#f6ad49', 'secondary': '#262629', 'bg': '#1C1C1E', 'text': '#F5F5F7'},
     ),
     ThemePreset(
         id='custom',
@@ -97,13 +97,15 @@ ThemePreset(
 
 DEFAULT_PRESET_ID = 'tyrian'
 
-# Dark Tyrian blue #192542 and yellow-orange #f6ad49.
-# Raised blue is Tyrian mixed toward white. Hover is the alternate yellow-orange.
-TYRIAN_BLUE = '#192542'
-TYRIAN_BLUE_RAISED = '#2A4467'
+# Apple Studio Dark neutral surfaces with surgical warm amber (#f6ad49) accent.
+# Legacy constant names are preserved so existing callers keep working.
+TYRIAN_BLUE = '#1C1C1E'
+TYRIAN_BLUE_RAISED = '#262629'
 YELLOW_ORANGE = '#f6ad49'
-YELLOW_ORANGE_HOVER = '#FFAB0F'
-YELLOW_ORANGE_WASH = '#FFF6DC'
+YELLOW_ORANGE_HOVER = '#FFBA5C'
+YELLOW_ORANGE_WASH = '#F5F5F7'
+YELLOW_ORANGE_DEEP = '#B86E00'
+ON_ACCENT = '#141416'
 
 # CSS custom property definitions for each accent preset
 ACCENT_TOKENS: dict[AccentId, dict[str, str]] = {
@@ -150,35 +152,45 @@ ACCENT_TOKENS: dict[AccentId, dict[str, str]] = {
     'custom': {},  # Populated dynamically from user custom tokens
 }
 
-# Amber is the accent (headings, primary action, selection), not the body text:
-# owner decision 2026-11-27 (docs/ui-issues.md I-633). Text values are the Home
-# tokens in ui/design_tokens.py; each clears 8:1 on TYRIAN_BLUE.
+# Headings use primary neutral ink (never orange); amber is reserved for the
+# single primary action, playhead/progress, active links, and focus rings.
 TYRIAN_BASE_DARK: dict[str, str] = {
     '--color-bg-deepest': TYRIAN_BLUE,
     '--color-bg-deep': TYRIAN_BLUE,
+    '--color-bg-sidebar': '#161618',
     '--color-bg-raised': TYRIAN_BLUE_RAISED,
-    '--color-bg-highlight': '#35557C',
-    '--color-bg-inset': '#142033',
-    '--color-text-primary': '#F4F7FB',
-    '--color-text-secondary': '#D5DEEA',
-    '--color-text-muted': '#B7C3D4',
-    '--color-text-heading': YELLOW_ORANGE,
-    '--color-border-subtle': 'rgba(168, 184, 204, 0.28)',
+    '--color-bg-highlight': '#323236',
+    '--color-bg-inset': '#131315',
+    '--color-text-primary': '#F5F5F7',
+    '--color-text-secondary': '#C7C7CC',
+    '--color-text-muted': '#98989D',
+    '--color-text-heading': '#F5F5F7',
+    '--color-border-subtle': 'rgba(255, 255, 255, 0.09)',
+    '--color-border-strong': 'rgba(255, 255, 255, 0.14)',
+    '--color-on-accent': ON_ACCENT,
     '--color-link': YELLOW_ORANGE,
-    '--color-waveform-bg': '#142033',
+    '--color-waveform-bg': '#131315',
+    '--color-waveform-fill': YELLOW_ORANGE,
 }
 
 TYRIAN_BASE_LIGHT: dict[str, str] = {
     '--color-bg-deepest': YELLOW_ORANGE_WASH,
     '--color-bg-deep': YELLOW_ORANGE_WASH,
+    '--color-bg-sidebar': '#ECECEE',
     '--color-bg-raised': '#FFFFFF',
-    '--color-bg-highlight': '#E7EDF6',
-    '--color-text-primary': TYRIAN_BLUE,
-    '--color-text-secondary': TYRIAN_BLUE,
-    '--color-text-muted': TYRIAN_BLUE_RAISED,
-    '--color-border-subtle': 'rgba(25, 37, 66, 0.22)',
-    '--color-waveform-bg': YELLOW_ORANGE_WASH,
-    '--color-link': TYRIAN_BLUE,
+    '--color-bg-highlight': '#E5E5EA',
+    '--color-bg-inset': '#E8E8ED',
+    '--color-text-primary': '#1D1D1F',
+    '--color-text-secondary': '#3A3A3C',
+    '--color-text-muted': '#636366',
+    '--color-text-heading': '#1D1D1F',
+    '--color-border-subtle': 'rgba(0, 0, 0, 0.09)',
+    '--color-border-strong': 'rgba(0, 0, 0, 0.15)',
+    '--color-on-accent': ON_ACCENT,
+    '--color-waveform-bg': '#E8E8ED',
+    '--color-link': YELLOW_ORANGE_DEEP,
+    # Waveforms and slider fills: deep amber clears 3:1 graphics contrast on light.
+    '--color-waveform-fill': YELLOW_ORANGE_DEEP,
 }
 
 # Base layer tokens (dark/light)
@@ -211,7 +223,7 @@ SIGNAL_TOKENS: dict[str, str] = {
     '--color-signal-low': '#4ecdc4',
     '--color-signal-mid': '#ffcc53',
     '--color-signal-high': '#ff6b6b',
-    '--color-danger': '#e85d5d',
+    '--color-danger': '#FF453A',
 }
 
 def get_preset_by_id(preset_id: str) -> ThemePreset:
@@ -254,7 +266,7 @@ def build_all_tokens(
     preset = get_preset_by_id(preset_id)
     if preset.accent_id == "tyrian":
         base = TYRIAN_BASE_LIGHT if mode == "light" else TYRIAN_BASE_DARK
-        return {**base, **get_accent_tokens("tyrian", custom_tokens)}
+        return {**base, **get_accent_tokens("tyrian", custom_tokens), **SIGNAL_TOKENS}
     base = get_base_tokens(mode)
     accent = get_accent_tokens(preset.accent_id, custom_tokens)
     

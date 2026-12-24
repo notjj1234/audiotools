@@ -140,6 +140,7 @@ MEDIA_TYPES = {
     "no_piano": "audio/wav",
     "guitar_split_diagnostics": "application/json",
     "guitar_weights_diagnostics": "application/json",
+    "debug_telemetry_bundle": "application/zip",
 }
 
 
@@ -151,6 +152,7 @@ def _job_response(job, user_id: str) -> JobResponse:
         kind=job.kind,
         stage=job.stage,
         message=job.message,
+        percent=job.percent,
         error=job.error,
         artifacts=job_manager.artifact_urls(job, user_id),
         title=title,
@@ -676,6 +678,7 @@ async def job_ws(websocket: WebSocket, job_id: str) -> None:
                             stage=job.stage,
                             message=job.message,
                             status=job.status,
+                            percent=job.percent,
                             artifacts=job_manager.artifact_urls(job, job.user_id),
                             kind=job.kind,
                         ).model_dump()

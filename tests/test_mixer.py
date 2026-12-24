@@ -129,6 +129,33 @@ def test_waveform_peaks(tmp_path: Path):
     assert float(peaks.max()) > 0.0
 
 
+
+def test_waveform_peaks_streams_blocks_with_the_same_envelope(tmp_path: Path, monkeypatch):
+    """Peaks come from block reads (no whole-song float64 array) and match the full-read math."""
+    rng = np.random.default_rng(0)
+    stereo = (rng.uniform(-1, 1, size=(10_007, 2)) * 0.8).astype(np.float32)
+    path = tmp_path / "stereo.wav"
+    sf.write(str(path), stereo, 44100, subtype="FLOAT")
+    chunk = len(stereo) // 64
+    expected = np.abs(stereo[: chunk * 64]).mean(axis=1).reshape(64, chunk).max(axis=1)
+
+    def no_full_read(*_a, **_k):
+        raise AssertionError("waveform_peaks must not load the whole file")
+
+    monkeypatch.setattr(sf, "read", no_full_read)
+    peaks = waveform_peaks(path, num_points=64)
+    assert peaks.dtype == np.float32
+    np.testing.assert_allclose(peaks, expected, rtol=1e-6)
+
+
+def test_waveform_peaks_short_and_empty_files(tmp_path: Path):
+    short = tmp_path / "short.wav"
+    sf.write(str(short), np.array([[0.5, -0.25], [-1.0, 0.0]], dtype=np.float32), 44100, subtype="FLOAT")
+    np.testing.assert_allclose(waveform_peaks(short, num_points=8), [0.375, 0.5])
+    empty = tmp_path / "empty.wav"
+    sf.write(str(empty), np.zeros((0, 2), dtype=np.float32), 44100)
+    assert waveform_peaks(empty, num_points=8).tolist() == [0.0] * 8
+
 def test_stem_energy_db_tone(tmp_path: Path):
     t = np.linspace(0, 1, 44100, endpoint=False)
     mono = (0.5 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)

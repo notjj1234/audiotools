@@ -117,6 +117,8 @@ for _path in _ui_root.rglob("*"):
 datas += [
     (str(ROOT / "src" / "audio_to_tab"), "audio_to_tab"),
     (str(ROOT / ".streamlit"), ".streamlit"),
+    # Settings > About reads these (ui.common.legal_docs_dir).
+    (str(ROOT / "docs" / "legal"), "docs/legal"),
 ]
 
 # Bundled ffmpeg (run packaging/bundle_ffmpeg.py first)
@@ -394,7 +396,7 @@ def _desktop_app_version() -> str:
         init_py.read_text(encoding="utf-8"),
         re.M,
     )
-    return match.group(1) if match else "0.1.6"
+    return match.group(1) if match else "0.1.7"
 
 
 def _version_tuple(version: str) -> tuple[int, int, int, int]:

@@ -26,6 +26,7 @@ class JobRecord:
     status: JobStatus = JobStatus.pending
     stage: str = "pending"
     message: str = ""
+    percent: float | None = None
     error: str | None = None
     artifacts: dict[str, str] = field(default_factory=dict)
     upload_path: str | None = None
@@ -75,6 +76,7 @@ class JobManager:
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self._local_work: dict[str, Path] = {}
+        self._percents: dict[str, float] = {}
 
     def save_upload_stream(self, filename: str, chunks, user_id: str) -> tuple[str, str]:
         """Save upload chunks to storage. Returns (upload_id, storage_key)."""
@@ -306,6 +308,11 @@ class JobManager:
             status=_status_from_db(row.status),
             stage=row.stage,
             message=row.message,
+            percent=(
+                1.0
+                if row.status == JobStatusDB.succeeded
+                else self._percents.get(row.id)
+            ),
             error=row.error,
             artifacts=arts,
             upload_path=upload_path,
@@ -415,8 +422,20 @@ class JobManager:
         await event_bus.unsubscribe(job_id, q)
 
     async def emit(
-        self, job_id: str, stage: str, message: str, status: JobStatus | None = None
+        self,
+        job_id: str,
+        stage: str,
+        message: str,
+        status: JobStatus | None = None,
+        *,
+        percent: float | None = None,
     ) -> None:
+        if percent is not None:
+            self._percents[job_id] = min(1.0, max(0.0, float(percent)))
+        elif status == JobStatus.succeeded:
+            self._percents[job_id] = 1.0
+        effective_percent = self._percents.get(job_id)
+
         db = db_module.SessionLocal()
         try:
             row = db.query(Job).filter(Job.id == job_id).first()
@@ -438,6 +457,7 @@ class JobManager:
             stage=stage,
             message=message,
             status=status if status is not None else current,
+            percent=effective_percent,
             artifacts=arts,
             kind=kind,
         )

@@ -564,3 +564,70 @@ def test_cuda_only_edition_ignores_probe_because_cpu_is_not_offered(monkeypatch)
     assert desktop_device_options(CPU_MID, platform="win32") == ["cuda"]
     assert resolve_desktop_speed("faster", CPU_MID, platform="win32")["device"] == "cuda"
     assert desktop_recommend(CPU_MID, platform="win32")["device"] == "cuda"
+
+
+def test_desktop_probe_prewarm_runs_torch_probe_once_in_background(monkeypatch):
+    """First New tab no longer blocks ~1.5 s on the torch import."""
+    import threading
+
+    from audio_to_tab import hardware
+
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow_probe_torch():
+        calls.append(threading.current_thread().name)
+        started.set()
+        release.wait(5)
+        return False, True
+
+    monkeypatch.setattr(hardware, "_cached_probe", None)
+    monkeypatch.setattr(hardware, "_prewarm_thread", None)
+    monkeypatch.setattr(hardware, "probe_torch", slow_probe_torch)
+    monkeypatch.setattr(hardware, "probe_ram_gb", lambda: 16.0)
+    monkeypatch.setattr(hardware, "probe_cpu_brand", lambda: "test")
+
+    first = hardware.prewarm_desktop_probe(delay_sec=0)
+    assert first is not None
+    assert hardware.prewarm_desktop_probe(delay_sec=0) is first
+    assert started.wait(5)
+    waiter = threading.Thread(target=hardware.get_desktop_probe)
+    waiter.start()
+    release.set()
+    waiter.join(5)
+    first.join(5)
+    assert calls == [first.name]
+    assert hardware.get_desktop_probe().mps is True
+
+
+def test_prewarm_never_waits_on_a_running_probe(monkeypatch):
+    """A rerun calling prewarm while torch imports must not stall on the probe lock."""
+    import threading
+    import time
+
+    from audio_to_tab import hardware
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_probe_torch():
+        started.set()
+        release.wait(5)
+        return False, False
+
+    monkeypatch.setattr(hardware, "_cached_probe", None)
+    monkeypatch.setattr(hardware, "_prewarm_thread", None)
+    monkeypatch.setattr(hardware, "probe_torch", slow_probe_torch)
+    monkeypatch.setattr(hardware, "probe_ram_gb", lambda: 8.0)
+    monkeypatch.setattr(hardware, "probe_cpu_brand", lambda: "test")
+
+    probing = threading.Thread(target=hardware.get_desktop_probe)
+    probing.start()
+    assert started.wait(5)
+    t0 = time.perf_counter()
+    hardware.prewarm_desktop_probe(delay_sec=0)
+    elapsed = time.perf_counter() - t0
+    release.set()
+    probing.join(5)
+    assert elapsed < 0.5

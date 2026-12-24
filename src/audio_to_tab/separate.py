@@ -12,7 +12,7 @@ import tempfile
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 
 from audio_to_tab.hardware import apply_recommended_cpu_threads, cpu_thread_env
@@ -200,6 +200,7 @@ def run_demucs_guitar_ft_inprocess(
     jobs: int = 1,
     shifts: int | None = None,
     overlap: float | None = None,
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ) -> None:
     """
     Run official HTDemucs-6s with community guitar-ft weights in-process.
@@ -256,14 +257,20 @@ def run_demucs_guitar_ft_inprocess(
         "shifts": shift_count,
         "overlap": overlap_val,
         "split": True,
-        "progress": False,
+        "progress": on_chunk_progress is not None,
         "num_workers": max(0, int(jobs)),
     }
     if segment is not None and int(segment) > 0:
         apply_kwargs["segment"] = float(segment)
 
-    with torch.no_grad():
-        sources = apply_model(model, wav[None], **apply_kwargs)[0]
+    if on_chunk_progress is not None:
+        from audio_to_tab.demucs_bootstrap import demucs_progress_hook
+
+        with demucs_progress_hook(on_chunk_progress, suppress_tqdm=True), torch.no_grad():
+            sources = apply_model(model, wav[None], **apply_kwargs)[0]
+    else:
+        with torch.no_grad():
+            sources = apply_model(model, wav[None], **apply_kwargs)[0]
     sources = sources * ref.std() + ref.mean()
 
     track_name = audio_path.stem
@@ -278,6 +285,7 @@ def run_demucs(
     *,
     should_abort: Callable[[], bool] | None = None,
     timeout_sec: float | None = None,
+    on_chunk_progress: Callable[[int, int], None] | None = None,
 ) -> None:
     """
     Run Demucs with CLI-style args (everything after ``python -m demucs``).
@@ -295,30 +303,53 @@ def run_demucs(
     if getattr(sys, "frozen", False):
         from demucs.separate import main as demucs_main
 
-        from audio_to_tab.demucs_bootstrap import install_soundfile_writer
+        from audio_to_tab.demucs_bootstrap import (
+            demucs_progress_hook,
+            install_soundfile_writer,
+        )
 
         apply_recommended_cpu_threads()
         install_soundfile_writer()
-        try:
-            demucs_main(demucs_args)
-        except SystemExit as exc:
-            code = exc.code
-            if code not in (0, None):
-                raise RuntimeError(f"Demucs failed with exit code {code}") from exc
+        ctx = (
+            demucs_progress_hook(on_chunk_progress, suppress_tqdm=True)
+            if on_chunk_progress is not None
+            else nullcontext()
+        )
+        with ctx:
+            try:
+                demucs_main(demucs_args)
+            except SystemExit as exc:
+                code = exc.code
+                if code not in (0, None):
+                    raise RuntimeError(f"Demucs failed with exit code {code}") from exc
         return
 
     cmd = [sys.executable, "-m", "audio_to_tab.demucs_bootstrap", *demucs_args]
     env = os.environ.copy()
     env.update(cpu_thread_env())
-    result = run_process(
-        cmd,
-        should_abort=should_abort,
-        timeout_sec=timeout_sec,
-        capture_output=True,
-        text=True,
-        env=env,
+
+    on_stderr_line: Callable[[str], None] | None = None
+    if on_chunk_progress is not None:
+        from audio_to_tab.demucs_bootstrap import parse_demucs_progress_line
+
+        def _handle_stderr(line: str) -> None:
+            parsed = parse_demucs_progress_line(line)
+            if parsed is not None:
+                on_chunk_progress(parsed[0], parsed[1])
+
+        on_stderr_line = _handle_stderr
+
+    run_kwargs = {
+        "should_abort": should_abort,
+        "timeout_sec": timeout_sec,
+        "capture_output": True,
+        "text": True,
+        "env": env,
         **subprocess_run_kwargs(),
-    )
+    }
+    if on_stderr_line is not None:
+        run_kwargs["on_stderr_line"] = on_stderr_line
+    result = run_process(cmd, **run_kwargs)
     if result.returncode != 0:
         raise RuntimeError(f"Demucs failed: {result.stderr or result.stdout}")
 

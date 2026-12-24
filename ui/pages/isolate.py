@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import html
 import json
@@ -11,6 +12,7 @@ import shutil
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import streamlit as st
@@ -33,12 +35,13 @@ from ui.desktop_export import (
     export_mix_to_folder,
     export_song_dir,
     export_tracks_to_folder,
+    sanitize_export_name,
+    unused_path,
     write_wav_48_24,
     open_path_in_os,
 )
 from ui.desktop_notify import notify as desktop_notify
 from ui.guitar_fixup import (
-    GUITAR_BACKUP_NAME,
     GUITAR_HPF_TUNING_CAPTION,
     GUITAR_PREREFINE_NAME,
     GUITAR_REFINED_NAME,
@@ -61,6 +64,7 @@ from ui.isolate_jobs import (
     apply_succeeded_job_to_session,
     delete_all_finished_jobs,
     delete_finished_job,
+    disk_space_problem,
     delete_library_run,
     enqueue_job,
     enqueue_local_batch,
@@ -76,7 +80,9 @@ from ui.isolate_jobs import (
     remove_job,
     requeue_job,
     resume_job,
+    retry_can_help,
     separation_in_progress,
+    unreadable_audio_reason,
     video_offset_sec_for_run,
     worker_busy,
 )
@@ -97,12 +103,22 @@ from ui.isolate_state import (
     DEFAULT_OUTCOME_CARD,
     DEFAULT_SPEED_PRESET,
     DEFAULT_TRACK_OPTIONS,
+    GUITAR_PICK_TILES,
+    ONE_GUITAR_PICK_HINT,
     OUTCOME_CARD_KEY,
     OUTCOME_CARD_ORDER,
     OUTCOME_CARDS,
+    PICK_TRACK_TILE_LABELS,
+    PICK_TRACK_TILE_ORDER,
+    UI_MODE_KEY,
+    ensure_guitar_tiles_initialized,
     get_effective_theme_mode,
+    guitar_split_tile_states,
+    options_include_guitar,
     outcome_icon_markdown,
     stem_icon_markdown,
+    sync_guitar_tiles_for_outcome,
+    toggle_guitar_part_tile,
     DEMUCS_STEM_CHECKBOX_IDS,
     DISMISSED_JOB_IDS_KEY,
     GUITAR_TRACK_OPTION_IDS,
@@ -195,6 +211,7 @@ from ui.isolate_state import (
     prefer_local_mixer_picture,
     migrate_track_options,
     mixer_component_key,
+    mixer_decode_cache_mb,
     ISOLATE_METRO_ACCENT_KEY,
     ISOLATE_METRO_APPLIED_KEY,
     ISOLATE_METRO_FOLLOW_KEY,
@@ -249,6 +266,7 @@ from ui.isolate_state import (
     stem_group_fields,
     stem_label_for_id,
     sync_output_name_on_upload,
+    upload_title,
     toggle_custom_stem_options,
     tracks_picker_help,
     upload_fingerprint,
@@ -271,6 +289,7 @@ from ui.media import (
 )
 from ui.project import (
     PROJECT_FILENAME,
+    apply_chord_edits,
     load_analysis_for_run,
     load_project,
     load_tab_for_run,
@@ -302,7 +321,9 @@ from audio_to_tab.hardware import (  # noqa: E402
     lite_detected_caption,
     lite_device_choice_ids,
     lite_device_plain_label,
+    prewarm_desktop_probe,
     lite_using_caption,
+    probe_ram_gb,
     roformer_max_audio_sec,
 )
 from audio_to_tab.ingest import (  # noqa: E402
@@ -360,8 +381,9 @@ from audio_to_tab.separate import is_demucs_available  # noqa: E402
 logger = logging.getLogger(__name__)
 
 STEM_HINTS = {
-    "piano": "Less accurate than other tracks. Demucs piano bleeds heavily.",
-    "guitar": "Isolation is harder than vocals/drums/bass; other instruments still bleed in",
+    # One short line: the guitar note filled three lines beside its slider.
+    "piano": "Less accurate than other tracks",
+    "guitar": "Other instruments may bleed in",
     "guitar1": "Legacy spatial label",
     "guitar2": "Legacy spatial label",
     "metronome": "Click track",
@@ -380,7 +402,7 @@ SECTION_OPTIONAL_HELP = (
     "Choose how much of the file to separate. Default is the whole track. "
     "On Lite, long songs use a lot of RAM and time. Try Safer: first 90 s if needed."
 )
-DOWNLOADS_HELP = "Export stems or a mix from the current Mixer run."
+DOWNLOADS_HELP = "Save the separate tracks, or the mix you hear now."
 _FILE_READY_TOASTED_KEY = "_isolate_file_ready_toasted_fp"
 _DOWNLOAD_STAMPS_KEY = "_isolate_download_stamps"
 _AUTO_ADVANCED_FP_KEY = "_isolate_auto_advanced_fp"
@@ -506,8 +528,8 @@ def _download_youtube_with_status(url: str, *, title: str) -> str | None:
 def _youtube_search_dialog() -> None:
     """Centered modal: search public videos, pick one to fill the URL and auto-download."""
     st.caption(
-        "Find a public video. **Use** downloads it so you can preview a section. "
-        "**Separate** queues the outcome already chosen on Home."
+        "**Use** downloads a video so you can choose a section and tracks first. "
+        "**Separate** downloads it and starts right away with your current choice of tracks."
     )
     with st.form("isolate_youtube_search_form", clear_on_submit=False, border=False):
         search_cols = st.columns([4, 1], vertical_alignment="bottom")
@@ -614,7 +636,7 @@ def _youtube_search_dialog() -> None:
                             type="secondary",
                             disabled=not url or busy,
                             width="stretch",
-                            help="Download this track and queue the outcome already chosen on Home.",
+                            help="Downloads this video and starts separating it with your current choice of tracks.",
                         )
                     if separate_clicked:
                         queue_youtube_url(st.session_state, url, title=title)
@@ -742,6 +764,15 @@ def _stem_waveform_peaks(path: Path, *, num_points: int = 512) -> list[float]:
     return _cached_waveform_peaks(str(path), mtime_ns, num_points)
 
 
+def _stem_waveform_peaks_many(stem_paths: dict[str, Path]) -> dict[str, list[float]]:
+    """Every stem's peaks at once: block reads release the GIL, so six stems take
+    about a third of the serial time on first open."""
+    names = list(stem_paths)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = pool.map(lambda name: _stem_waveform_peaks(stem_paths[name]), names)
+        return dict(zip(names, results, strict=True))
+
+
 def _artifact_fingerprint(stem_paths: dict[str, Path]) -> str:
     payload = "|".join(f"{k}:{v}" for k, v in sorted((n, str(p)) for n, p in stem_paths.items()))
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
@@ -757,6 +788,7 @@ def _stem_paths_from_artifacts(artifacts_map: dict) -> dict[str, Path]:
             "guitar_split_diagnostics",
             "stem_presence_diagnostics",
             "bass_bleed_diagnostics",
+            "debug_telemetry_bundle",
         )
         and Path(path).suffix.lower() == ".wav"
     }
@@ -791,6 +823,18 @@ def _cached_probe_duration_sec(audio_path: Path) -> float | None:
     st.session_state["isolate_duration_fp"] = cache_key
     st.session_state["isolate_duration_sec"] = duration
     return duration
+
+
+def _cached_unreadable_reason(audio_path: Path) -> str | None:
+    """Why the file will not open. Checked once per file, and only when its length
+    could not be read, so a normal song never pays for it."""
+    if _cached_probe_duration_sec(audio_path) is not None:
+        return None
+    cache_key = _duration_cache_key(audio_path)
+    if st.session_state.get("isolate_unreadable_fp") != cache_key:
+        st.session_state["isolate_unreadable_fp"] = cache_key
+        st.session_state["isolate_unreadable_reason"] = unreadable_audio_reason(audio_path)
+    return st.session_state.get("isolate_unreadable_reason")
 
 
 def _sync_upload_output_name(uploaded: object) -> None:
@@ -866,6 +910,12 @@ def _load_low_end_recovery_diagnostics(artifacts: dict) -> dict:
         return {}
 
 
+def _show_quick_debleed(debleed_key: str, restore_key: str) -> None:
+    """Set the two controls to what Quick de-bleed does. Only a callback may."""
+    st.session_state[debleed_key] = True
+    st.session_state[restore_key] = 0.0
+
+
 def _render_guitar_fixup_panel(
     stem_paths: dict[str, Path],
     run_dir: Path,
@@ -905,13 +955,14 @@ def _render_guitar_fixup_panel(
         if framed
         else st.container()
     )
+    pro = is_pro_mode(st.session_state)
     with frame:
         st.caption(
-            "Fix boomy bass bleed or thin low notes on the **guitar** stem only. "
-            f"Each apply resets from `{GUITAR_BACKUP_NAME}` (saved on first apply)."
+            "Clean up the **Guitar** track without separating again. "
+            "**Reset fix-up** brings back the original."
         )
 
-        if quality.get("high_end_energy_share") is not None:
+        if pro and quality.get("high_end_energy_share") is not None:
             high_share = quality["high_end_energy_share"]
             competitor_overlap = quality.get("competitor_overlap") or {}
             overlap = max(competitor_overlap.values()) if competitor_overlap else None
@@ -957,20 +1008,18 @@ def _render_guitar_fixup_panel(
                         result.artifact_updates,
                     )
                     invalidate_mixer_playback(st.session_state)
-                    st.success(result.message)
+                    st.session_state["isolate_flash"] = result.message
                     st.rerun()
                 else:
                     st.error(result.message)
 
-        if flagged:
+        # Quick de-bleed needs the bass track; never suggest it while it is off.
+        if flagged and has_bass:
             share = bass_bleed.get("low_band_energy_share")
-            hint = (
-                f"Bass-heavy guitar detected (low-band share {share:.2f}). "
-                "Try **Quick de-bleed** below."
-                if isinstance(share, (int, float))
-                else "Bass-heavy guitar detected. Try **Quick de-bleed** below."
+            measured = (
+                f" (low-end share {share:.2f})" if pro and isinstance(share, (int, float)) else ""
             )
-            st.info(hint)
+            st.info(f"The guitar track sounds bass-heavy{measured}. Try **Quick de-bleed** below.")
 
         col_debleed, col_restore = st.columns(2)
         with col_debleed:
@@ -985,8 +1034,9 @@ def _render_guitar_fixup_panel(
                 key=debleed_key,
             )
             if not has_bass:
-                st.caption("No bass stem in this run. De-bleed unavailable.")
-            st.caption(GUITAR_HPF_TUNING_CAPTION)
+                st.caption("Needs a Bass track. Separate the song with Bass to use it.")
+            if pro:
+                st.caption(GUITAR_HPF_TUNING_CAPTION)
         with col_restore:
             st.slider(
                 "Low-end restore (dB)",
@@ -997,33 +1047,32 @@ def _render_guitar_fixup_panel(
                 key=restore_key,
             )
 
-        if recovery.get("attempted"):
+        if pro and recovery.get("attempted"):
             st.caption(
                 f"Last fix: {recovery.get('reason', 'applied')} "
                 f"(de-bleed={recovery.get('sub_bass_debleed_applied')}, "
                 f"restore={recovery.get('harmonic_restore_applied')})"
             )
 
-        btn_apply, btn_quick, btn_reset = st.columns(3)
-        with btn_apply:
+        with st.container(horizontal=True):
             apply_clicked = st.button(
                 "Apply to guitar",
                 type="primary",
                 key=f"mixer_fixup_apply_{run_fp}",
             )
-        with btn_quick:
             quick_clicked = st.button(
                 "Quick de-bleed",
                 key=f"mixer_fixup_quick_{run_fp}",
                 disabled=not has_bass,
+                on_click=_show_quick_debleed,
+                args=(debleed_key, restore_key),
                 help="Subtractive bass de-bleed only (no restore). Add restore manually if needed.",
             )
-        with btn_reset:
             reset_clicked = st.button(
                 "Reset fix-up",
                 key=f"mixer_fixup_reset_{run_fp}",
                 disabled=not backup_exists,
-                help=f"Restore guitar from `{GUITAR_BACKUP_NAME}` before fix-up.",
+                help="Bring back the Guitar track as it was before any fix-up.",
             )
 
         result = None
@@ -1045,8 +1094,6 @@ def _render_guitar_fixup_panel(
                     sub_bass_debleed=True,
                     low_end_restore_db=0.0,
                 )
-            st.session_state[debleed_key] = True
-            st.session_state[restore_key] = 0.0
         elif reset_clicked:
             with st.spinner("Resetting guitar fix-up..."):
                 result = reset_mixer_guitar_fixup(
@@ -1064,7 +1111,8 @@ def _render_guitar_fixup_panel(
                 result.artifact_updates,
             )
             invalidate_mixer_playback(st.session_state)
-            st.success(result.message)
+            # A toast after the rerun; a message drawn before it was never seen.
+            st.session_state["isolate_flash"] = result.message
             st.rerun()
         else:
             st.error(result.message)
@@ -1119,7 +1167,7 @@ def _render_guitar_split_controls(
             LEAD_RHYTHM_VIEW_COMBINED: "One Guitar track",
         }
         current = st.session_state.get(view_key, LEAD_RHYTHM_VIEW_SPLIT)
-        view_col, swap_col = st.columns([3, 1], vertical_alignment="bottom")
+        view_col, swap_col = st.columns([2, 1], vertical_alignment="bottom")
         with view_col:
             choice = st.segmented_control(
                 "Guitar in the mixer",
@@ -1134,6 +1182,7 @@ def _render_guitar_split_controls(
                 "Swap Lead and Rhythm",
                 key=f"{view_key}_swap",
                 type="secondary",
+                width="stretch",
                 help="If the labels are the wrong way round (it's a best guess when the "
                 "message says so), trade them. Files are swapped in place.",
             )
@@ -1321,24 +1370,36 @@ def _sync_metronome_options_from_mixer(
     _persist_isolate_ui_state()
 
 
+def _save_player_state(run_dir: Path, project: dict, *, force: bool = False) -> bool:
+    """Save ``project``. A full disk must not take the player down, so say so once."""
+    try:
+        wrote = save_project(run_dir, project, force=force)
+    except OSError:
+        if not st.session_state.get("isolate_project_save_failed"):
+            st.session_state["isolate_project_save_failed"] = True
+            st.toast(
+                "Could not save your changes to this song. Check that the disk has free space.",
+                icon=":material/error:",
+            )
+        return False
+    st.session_state.pop("isolate_project_save_failed", None)
+    return wrote
+
+
 def _persist_project_from_mixer(
     run_dir: Path,
     mixer_state: dict | None,
-    *,
-    force: bool = False,
 ) -> bool:
-    """Save player state at most once per second (or immediately with ``force``)."""
+    """Save player state. Nothing is written when nothing changed.
+
+    Every report is saved: the mixer already waits for a pause before sending one,
+    and one skipped here is lost if the user then leaves the page.
+    """
     if not isinstance(mixer_state, dict):
-        return False
-    stamp_key = f"isolate_project_save_at::{run_dir}"
-    now = time.time()
-    if not force and now - float(st.session_state.get(stamp_key) or 0.0) < 1.0:
         return False
     project, _warning = load_project(run_dir)
     update_from_mixer(project, mixer_state)
-    wrote = save_project(run_dir, project)
-    st.session_state[stamp_key] = now
-    return wrote
+    return _save_player_state(run_dir, project)
 
 
 def _render_live_mixer(
@@ -1383,7 +1444,7 @@ def _render_live_mixer(
         if not (run_dir / PROJECT_FILENAME).is_file():
             # First open of an older run: create the mutable player manifest now
             # so the first mixer report has a file to update.
-            save_project(run_dir, project, force=True)
+            _save_player_state(run_dir, project, force=True)
     seed_mixer_state = project.get("mixer") if project else {}
     seed_mixer_state = seed_mixer_state if isinstance(seed_mixer_state, dict) else {}
     volumes = dict(seed_mixer_state.get("volumesDb") or {})
@@ -1420,6 +1481,7 @@ def _render_live_mixer(
         tab_payload = load_tab_for_run(run_dir, project, pdf_url=tab_pdf_url)
 
     safe_base = (base_name or "stems").strip() or "stems"
+    peaks = _stem_waveform_peaks_many({name: stem_paths[name] for name in stem_names if name in urls})
     stems_arg = [
         {
             "id": name,
@@ -1427,7 +1489,7 @@ def _render_live_mixer(
             "url": urls[name],
             "downloadUrl": download_urls.get(name, urls[name]),
             "downloadFilename": f"{safe_base}_{name}.wav",
-            "peaks": _stem_waveform_peaks(stem_paths[name]),
+            "peaks": peaks[name],
             "hint": STEM_HINTS.get(name, ""),
             **stem_group_fields(name),
         }
@@ -1464,25 +1526,44 @@ def _render_live_mixer(
         analysis=analysis_payload,
         tab=tab_payload,
         initial_loop=practice_seed.get("initial_loop"),
+        practice_edits=project.get("edits") if project else None,
         count_in_bars=int(practice_seed.get("count_in_bars") or 0),
         initial_rate=float(practice_seed.get("playback_rate") or 1.0),
         initial_semitones=int(practice_seed.get("playback_semitones") or 0),
         stem_trims=project.get("stem_trims") if isinstance(project, dict) else {},
         seek_sec=st.session_state.pop("isolate_seek_sec", None),
+        decode_cache_mb=mixer_decode_cache_mb(probe_ram_gb()),
         key=mixer_key,
     )
 
 
-def _init_track_picker_session(*, prefer_roformer: bool) -> None:
-    """Seed track picker widget keys from legacy preset or defaults (once)."""
+def _init_track_picker_session(
+    *, prefer_roformer: bool, guitar_option: str | None = None
+) -> None:
+    """Seed track picker widget keys from a saved pick, a legacy preset, or the
+    default card (once)."""
     if st.session_state.get("isolate_track_picker_initialized"):
         return
-    migrated = migrate_track_options(st.session_state)
-    migrated = promote_default_guitar_option(
-        migrated,
-        roformer_available=is_roformer_backend_available(),
-        prefer_roformer=prefer_roformer,
+    has_saved = bool(st.session_state.get("isolate_track_options")) or isinstance(
+        st.session_state.get("isolate_separation_preset"), str
     )
+    if has_saved:
+        migrated = migrate_track_options(st.session_state)
+        migrated = promote_default_guitar_option(
+            migrated,
+            roformer_available=is_roformer_backend_available(),
+            prefer_roformer=prefer_roformer,
+        )
+    else:
+        # A first visit starts on the card shown as the default, so what is
+        # highlighted is what Separate makes. It began on a vocals + guitar
+        # pick that matched no card, so neither card looked chosen.
+        migrated = resolve_outcome_card(
+            DEFAULT_OUTCOME_CARD,
+            roformer_available=is_roformer_backend_available(),
+            prefer_roformer=prefer_roformer,
+            guitar_option=guitar_option,
+        )
     for oid in DEMUCS_STEM_CHECKBOX_IDS:
         st.session_state[f"isolate_track_{oid}"] = oid in migrated
     guitar_pick = next((g for g in migrated if g in GUITAR_TRACK_OPTION_IDS), None)
@@ -1591,6 +1672,7 @@ def _render_outcome_tile(
             guitar_option=guitar_option,
         )
         st.session_state[OUTCOME_CARD_KEY] = card_id
+        sync_guitar_tiles_for_outcome(st.session_state, card_id)
         _sync_track_widgets_from_options(option_ids)
         _rerun_after_tile_pick()
 
@@ -1598,23 +1680,34 @@ def _render_outcome_tile(
 def _render_stem_tile(
     stem_id: str, *, selected: bool, prefer_roformer: bool, guitar_option: str | None = None
 ) -> None:
-    """One custom-grid stem. Clicking toggles the existing Pro session keys."""
+    """One custom-grid stem (or Lead/Rhythm guitar part). Clicking toggles session keys."""
+    label = PICK_TRACK_TILE_LABELS.get(stem_id) or CUSTOM_STEM_CHOICES[stem_id]
     clicked = st.button(
         f"{stem_icon_markdown(stem_id, selected=selected, light=_tiles_use_light_icons())}\n"
-        f"{CUSTOM_STEM_CHOICES[stem_id]}",
+        f"{label}",
         type="primary" if selected else "secondary",
         key=f"isolate_stem_pick_{stem_id}",
         width="stretch",
     )
     if clicked:
         roformer_ok = is_roformer_backend_available()
-        new_options = toggle_custom_stem_options(
-            _collect_track_options_from_session(),
-            stem_id,
-            roformer_available=roformer_ok,
-            prefer_roformer=prefer_roformer,
-            guitar_option=guitar_option,
-        )
+        if stem_id in GUITAR_PICK_TILES:
+            new_options = toggle_guitar_part_tile(
+                st.session_state,
+                stem_id,
+                _collect_track_options_from_session(),
+                roformer_available=roformer_ok,
+                prefer_roformer=prefer_roformer,
+                guitar_option=guitar_option,
+            )
+        else:
+            new_options = toggle_custom_stem_options(
+                _collect_track_options_from_session(),
+                stem_id,
+                roformer_available=roformer_ok,
+                prefer_roformer=prefer_roformer,
+                guitar_option=guitar_option,
+            )
         _sync_track_widgets_from_options(new_options)
         matched = outcome_card_for_options(
             new_options,
@@ -1622,6 +1715,12 @@ def _render_stem_tile(
             prefer_roformer=prefer_roformer,
             guitar_option=guitar_option,
         )
+        lead_on, rhythm_on = guitar_split_tile_states(
+            st.session_state,
+            guitar_selected=options_include_guitar(new_options),
+        )
+        if matched == "band" and not (lead_on and rhythm_on):
+            matched = None
         st.session_state[OUTCOME_CARD_KEY] = matched or CUSTOM_OUTCOME_CARD
         _rerun_after_tile_pick()
 
@@ -1632,9 +1731,11 @@ def _rerun_preserve_scroll() -> None:
 
 
 PENDING_QUEUE_DELETE_KEY = "isolate_pending_queue_delete"
-_DELETING_TRACKS_CAPTION = "Deleting separated tracks…"
-_DELETED_TRACKS_FLASH = "Deleted separated tracks."
-_DELETE_FAILED_FLASH = "Could not delete that separation."
+_DELETING_TRACKS_CAPTION = "Moving to Deleted…"
+_DELETED_TRACKS_FLASH = "Moved to Deleted. You can recover it on Home."
+_DELETE_FAILED_FLASH = (
+    "Could not delete that song. It may still be in use. Wait a moment, then try again."
+)
 
 
 def _rerun_after_tile_pick() -> None:
@@ -1652,15 +1753,25 @@ def _render_custom_stem_grid(
     *, selected_stems: set[str], prefer_roformer: bool, guitar_option: str | None = None
 ) -> None:
     st.markdown("**Or pick tracks**")
-    cols = st.columns(3)
-    for idx, stem_id in enumerate(CUSTOM_STEM_TILE_ORDER):
-        with cols[idx % 3]:
+    lead_on, rhythm_on = ensure_guitar_tiles_initialized(
+        st.session_state, guitar_selected="guitar" in selected_stems
+    )
+    cols = st.columns(4)
+    for idx, stem_id in enumerate(PICK_TRACK_TILE_ORDER):
+        if stem_id == "lead_guitar":
+            is_selected = lead_on
+        elif stem_id == "rhythm_guitar":
+            is_selected = rhythm_on
+        else:
+            is_selected = stem_id in selected_stems
+        with cols[idx % 4]:
             _render_stem_tile(
                 stem_id,
-                selected=stem_id in selected_stems,
+                selected=is_selected,
                 prefer_roformer=prefer_roformer,
                 guitar_option=guitar_option,
             )
+    st.caption(ONE_GUITAR_PICK_HINT)
 
 
 def _render_lite_guitar_engine_chooser(
@@ -1750,7 +1861,7 @@ def _render_outcome_picker(
         ):
             st.session_state.pop(LITE_GUITAR_FELL_BACK_KEY, None)
 
-    _init_track_picker_session(prefer_roformer=prefer_roformer)
+    _init_track_picker_session(prefer_roformer=prefer_roformer, guitar_option=guitar_option)
     option_ids = _collect_track_options_from_session()
     matched = outcome_card_for_options(
         option_ids,
@@ -1758,6 +1869,12 @@ def _render_outcome_picker(
         prefer_roformer=prefer_roformer,
         guitar_option=guitar_option,
     )
+    lead_on, rhythm_on = ensure_guitar_tiles_initialized(
+        st.session_state,
+        guitar_selected=options_include_guitar(option_ids),
+    )
+    if matched == "band" and not (lead_on and rhythm_on):
+        matched = None
     if matched:
         st.session_state[OUTCOME_CARD_KEY] = matched
     else:
@@ -1785,6 +1902,8 @@ def _render_outcome_picker(
                 prefer_roformer=prefer_roformer,
                 guitar_option=guitar_option,
             )
+            if matched == "band" and not (lead_on and rhythm_on):
+                matched = None
             st.session_state[OUTCOME_CARD_KEY] = matched or CUSTOM_OUTCOME_CARD
             selected = str(st.session_state.get(OUTCOME_CARD_KEY) or CUSTOM_OUTCOME_CARD)
 
@@ -1828,14 +1947,6 @@ def _render_outcome_picker(
                 duration_known=duration_known,
                 roformer_available=roformer_ok,
             )
-            # Lite gets the same opt-in (off by default) whenever Guitar is picked.
-            if "guitar" in selected_stems:
-                st.checkbox(
-                    LEAD_RHYTHM_TOGGLE_LABEL,
-                    help=LEAD_RHYTHM_TOGGLE_HELP,
-                    key="isolate_lead_rhythm",
-                    **persist,
-                )
 
     if pro:
         with advanced:
@@ -1846,6 +1957,12 @@ def _render_outcome_picker(
             roformer_available=roformer_ok,
             prefer_roformer=prefer_roformer,
         )
+        lead_on, rhythm_on = guitar_split_tile_states(
+            st.session_state,
+            guitar_selected=options_include_guitar(option_ids),
+        )
+        if matched == "band" and not (lead_on and rhythm_on):
+            matched = None
         if matched:
             st.session_state[OUTCOME_CARD_KEY] = matched
         else:
@@ -2141,14 +2258,13 @@ def _render_engine_panel(
             two_stems=resolved.get("two_stems"),
             emit_stems=resolved.get("emit_stems"),
         )
-        st.checkbox(
-            LEAD_RHYTHM_TOGGLE_LABEL,
-            disabled=not lr_ok,
-            help=LEAD_RHYTHM_TOGGLE_HELP
-            + ("" if lr_ok else " Needs a track mix that includes Guitar."),
-            key="isolate_lead_rhythm",
-            **persist,
-        )
+        if lr_ok:
+            st.caption(
+                "Lead and Rhythm guitar are controlled by the **Lead guitar** and "
+                "**Rhythm guitar** tiles above. " + ONE_GUITAR_PICK_HINT
+            )
+        else:
+            st.caption("Lead/Rhythm split needs a track mix that includes Guitar.")
         # Rendered unconditionally but disabled off-model, with the reason stated.
         # Appearing and disappearing as the track picker changed made these look
         # like a glitch, and a hidden-but-checked box still altered the run.
@@ -2545,7 +2661,10 @@ def _render_region_controls(audio_path: Path | None) -> tuple[float, float | Non
 
     duration = _cached_probe_duration_sec(audio_path)
     if duration is None:
-        st.caption("Length unknown. The full file will be processed.")
+        if problem := _cached_unreadable_reason(audio_path):
+            st.error(f"{problem} Choose another file.")
+        else:
+            st.caption("Length unknown. The full file will be processed.")
         return 0.0, None, None
 
     # The picker shows the range and its length; Pro's two extra captions
@@ -2864,7 +2983,7 @@ def _separation_choice_from_session(
             roformer_available=roformer_ok,
         ):
             st.session_state.pop(LITE_GUITAR_FELL_BACK_KEY, None)
-    _init_track_picker_session(prefer_roformer=prefer_roformer)
+    _init_track_picker_session(prefer_roformer=prefer_roformer, guitar_option=guitar_option)
     option_ids = _collect_track_options_from_session()
     matched = outcome_card_for_options(
         option_ids,
@@ -2872,6 +2991,12 @@ def _separation_choice_from_session(
         prefer_roformer=prefer_roformer,
         guitar_option=guitar_option,
     )
+    lead_on, rhythm_on = ensure_guitar_tiles_initialized(
+        st.session_state,
+        guitar_selected=options_include_guitar(option_ids),
+    )
+    if matched == "band" and not (lead_on and rhythm_on):
+        matched = None
     if matched:
         st.session_state[OUTCOME_CARD_KEY] = matched
     else:
@@ -3035,14 +3160,14 @@ def _render_separation_controls() -> dict:
     audio_path = None if is_batch else _active_source_path(single)
     carry_name = st.session_state.get("carry_over_audio_name")
     if single is not None:
-        default_name = Path(single.name).stem
+        default_name = upload_title(single.name)
     elif carry_name:
         default_name = Path(str(carry_name)).stem
     if default_name and not st.session_state.get("isolate_output_name"):
         st.session_state["isolate_output_name"] = default_name
     if step == SETUP_STEP_SEPARATE and not is_batch:
         st.text_input(
-            "Output name",
+            "Song name",
             help="Used for downloaded file names. Defaults to the uploaded file's name.",
             key="isolate_output_name",
             max_chars=100,
@@ -3092,6 +3217,11 @@ def _render_separation_controls() -> dict:
             duration_known=effective_sec is not None,
         )
     custom_stems = list(resolved.get("stems") or [])
+    file_problem = (
+        _cached_unreadable_reason(audio_path)
+        if not is_batch and audio_path is not None and audio_path.exists()
+        else None
+    )
 
     speed_id = st.session_state.get("isolate_speed_preset")
     lite_auto = lite_auto_choice(probe) if not pro else None
@@ -3168,7 +3298,8 @@ def _render_separation_controls() -> dict:
         "two_stems": resolved["two_stems"],
         "custom_stems": custom_stems,
         "track_options": list(track_options),
-        "error": preset_error or youtube_error,
+        "error": preset_error or youtube_error or file_problem,
+        "file_problem": file_problem,
         "quality": quality,
         "device": device,
         "start_sec": start_sec,
@@ -3279,16 +3410,14 @@ def _request_loading_overlay() -> None:
 
 def _scroll_main_to_top(token: int = 0) -> None:
     """Always-on 0-height slot. Scrolls stMain / section.main when token advances."""
-    import streamlit.components.v1 as components
-
     token_js = int(token or 0)
-    components.html(
+    st.html(
         f"""
 <script>
 (function () {{
   var token = {token_js};
-  var doc = window.parent && window.parent.document ? window.parent.document : document;
-  var win = window.parent || window;
+  var doc = document;
+  var win = window;
   if (!token || win.__isolateScrollToken === token) return;
   win.__isolateScrollToken = token;
   function go() {{
@@ -3317,8 +3446,7 @@ def _scroll_main_to_top(token: int = 0) -> None:
 }})();
 </script>
         """,
-        height=0,
-        width=0,
+        unsafe_allow_javascript=True,
     )
 
 
@@ -3330,12 +3458,32 @@ def _staged_source_name() -> str:
 
 
 def _render_running_progress(status: dict) -> None:
+    import html as html_lib
+
     view = running_progress_view(status, time.time())
     st.progress(min(1.0, max(0.0, float(view["percent"]))))
     bits = [str(view.get("label") or ""), str(view.get("eta_line") or "")]
-    st.markdown(" · ".join(b for b in bits if b) or "\u00a0")
+    line = " · ".join(b for b in bits if b) or "\u00a0"
+    st.markdown(
+        '<style>'
+        '.att-job-live{display:inline-flex;align-items:center;gap:8px;line-height:1.4;}'
+        '.att-job-live-dot{width:8px;height:8px;border-radius:99px;background:#F6AD49;flex:none;'
+        'animation:att-job-pulse 1.2s ease-in-out infinite;}'
+        '@keyframes att-job-pulse{0%,100%{opacity:1;}50%{opacity:0.35;}}'
+        '@media (prefers-reduced-motion:reduce){.att-job-live-dot{animation:none;}}'
+        '</style>'
+        f'<div class="att-job-live" role="status" aria-live="polite">'
+        f'<span class="att-job-live-dot" aria-hidden="true"></span>'
+        f'<span>{html_lib.escape(line)}</span></div>',
+        unsafe_allow_html=True,
+    )
     # Always paint the hint slot so a stage change does not grow/shrink the strip.
-    st.caption(str(view.get("hint") or "\u00a0"))
+    caption_bits = [
+        str(view.get("activity_note") or "").strip(),
+        str(view.get("hint") or "").strip(),
+    ]
+    caption_text = " · ".join(b for b in caption_bits if b) or "\u00a0"
+    st.caption(caption_text)
     # Stage-by-stage breakdown is Pro detail. In Lite it competes with the single
     # percentage line that answers the only question being asked: how much longer.
     if is_pro_mode(st.session_state):
@@ -3350,6 +3498,7 @@ def _render_compact_running_hint(status: dict) -> None:
     bits = [
         str(title),
         str(view.get("label") or ""),
+        str(view.get("activity_note") or ""),
         str(view.get("eta_line") or ""),
         "Open Queue for Pause/Stop",
     ]
@@ -3362,13 +3511,14 @@ def _retry_failed_job(job_id: str) -> None:
     if new_id:
         dismiss_failed_job(st.session_state, job_id)
         ensure_worker_started()
-        _rerun_preserve_scroll()
-        return
-    st.session_state["isolate_flash"] = (
-        "Cannot retry. The original audio file is no longer on disk. "
-        "Add the file again on Home."
-    )
-    _rerun_preserve_scroll()
+    else:
+        st.session_state["isolate_flash"] = (
+            "Cannot retry. The original audio file is no longer on disk. "
+            "Add the file again on Home."
+        )
+    # The whole page, not just this card: the tab's progress and the message
+    # above are both drawn by the page, so a press seemed to do nothing.
+    st.rerun()
 
 
 def _job_source_title(job: dict) -> str:
@@ -3380,6 +3530,12 @@ def _job_source_title(job: dict) -> str:
     return format_source_title(str(title), kind)
 
 
+_JOB_ACTIVE_STATUSES = frozenset({"queued", "running", "paused", "pausing"})
+# Newest first, and the oldest runs first: a full batch (BATCH_FILE_LIMIT) must fit,
+# or the one running is past the end and its progress and finish go unseen.
+_RECENT_JOBS = 60
+
+
 def _toggle_queue_panel() -> None:
     st.session_state[ISOLATE_QUEUE_PANEL_OPEN_KEY] = not bool(
         st.session_state.get(ISOLATE_QUEUE_PANEL_OPEN_KEY)
@@ -3387,9 +3543,15 @@ def _toggle_queue_panel() -> None:
 
 
 def _queue_visible_count() -> int:
-    """Cheap badge for the header Queue control (in-flight + finished with wavs)."""
+    """Badge for the header Queue control: jobs still to finish.
+
+    Finished ones are history. Counted too, it read as that many still waiting.
+    """
     try:
-        return len(jobs_visible_in_queue(list_jobs(limit=30)))
+        return sum(
+            str(job.get("status") or "") in _JOB_ACTIVE_STATUSES
+            for job in list_jobs(limit=_RECENT_JOBS)
+        )
     except Exception:
         return 0
 
@@ -3448,7 +3610,7 @@ def _confirm_button(
     help: str | None = None,
     width: str = "content",
 ) -> bool:
-    """Two-step button for deletes with no undo. True only on the confirm click."""
+    """Two-step button for deletes. True only on the confirm click."""
     flag = f"{key}__confirm"
     if st.session_state.get(flag):
         confirmed = st.button(
@@ -3538,11 +3700,19 @@ def _render_job_queue_panel() -> None:
         return
     if parts["succeeded"]:
         n_done = len(parts["succeeded"])
+        songs = "1 song" if n_done == 1 else f"{n_done} songs"
+        key = "isolate_delete_all_finished"
+        # Reads like clearing a list, and the songs go with it: say so in the open.
+        if st.session_state.get(f"{key}__confirm"):
+            st.caption(
+                f"This takes {songs} out of your library, not just this list. "
+                "You can recover them from Deleted on Home."
+            )
         if _queue_confirm_pair(
-            "Delete all finished",
-            key="isolate_delete_all_finished",
-            confirm_label=f"Delete {n_done} from disk",
-            confirm_help="Removes the separated tracks for every finished job. No undo.",
+            "Delete all finished songs",
+            key=key,
+            confirm_label=f"Delete {songs}",
+            confirm_help="Moves every finished song to Deleted on Home.",
         ):
             _request_queue_delete(parts["succeeded"])
     waiting_ids = queued_job_ids()
@@ -3737,7 +3907,7 @@ def _render_queue_job_row(
     status = job.get("status", "unknown")
     title = _job_source_title(job)
     job_id = str(job.get("id") or "")
-    label = "done" if status == "succeeded" else status
+    label = "Done" if status == "succeeded" else str(status).capitalize()
     st.write(f"**{title}** · {label}")
     if status == "failed":
         _render_job_failure(
@@ -3766,15 +3936,15 @@ def _render_queue_job_row(
             if _queue_confirm_pair(
                 "Delete",
                 key=f"delete_finished_{job_id}",
-                confirm_label="Delete from disk",
-                confirm_help="Removes this job's separated tracks. No undo.",
+                confirm_label="Move to Deleted",
+                confirm_help="You can recover this song from Deleted on Home.",
                 width="stretch",
             ):
                 _request_queue_delete([read_status(job_id) or job])
             return
         open_col, delete_col = st.columns(2)
         with open_col:
-            if st.button("Open in Mixer", key=f"open_mixer_{job_id}", width="stretch"):
+            if st.button("Open in mixer", key=f"open_mixer_{job_id}", width="stretch"):
                 fresh = read_status(job_id) or job
                 if apply_succeeded_job_to_session(
                     st.session_state,
@@ -3794,8 +3964,8 @@ def _render_queue_job_row(
             if _queue_confirm_pair(
                 "Delete",
                 key=f"delete_finished_{job_id}",
-                confirm_label="Delete from disk",
-                confirm_help="Removes this job's separated tracks. No undo.",
+                confirm_label="Move to Deleted",
+                confirm_help="You can recover this song from Deleted on Home.",
                 width="stretch",
             ):
                 _request_queue_delete([read_status(job_id) or job])
@@ -3858,7 +4028,8 @@ def _render_queue_job_row(
                 ensure_worker_started()
                 _rerun_preserve_scroll()
         return
-    if status == "failed" and job_id:
+    # A damaged file fails the same way again, so it only gets Remove (below).
+    if status == "failed" and job_id and retry_can_help(job.get("error") or job.get("message")):
         retry_col, remove_col = st.columns(2)
         with retry_col:
             if st.button(
@@ -3895,24 +4066,23 @@ def _render_failed_strip(failed: dict) -> None:
     job_id = str(failed.get("id") or "")
     title = _job_source_title(failed)
     st.error(f"**{title}** failed: {format_job_error(failed.get('error'))}")
-    retry_col, dismiss_col, _ = st.columns([1, 1, 4])
-    with retry_col:
-        if st.button(
+    # Not columns: this card is narrow and columns broke the words in half.
+    with st.container(horizontal=True):
+        # A damaged file fails the same way every time, so only Dismiss is offered.
+        if retry_can_help(failed.get("error")) and st.button(
             "Try again",
             key=f"isolate_retry_{job_id}",
             type="primary",
-            width="stretch",
             help="Queue the same track with the same settings.",
         ):
             _retry_failed_job(job_id)
-    with dismiss_col:
         if st.button(
             "Dismiss",
             key=f"isolate_dismiss_{job_id}",
-            width="stretch",
             help="Hide this here. The job stays in Queue.",
         ):
             dismiss_failed_job(st.session_state, job_id)
+            _persist_isolate_ui_state()
             _rerun_preserve_scroll()
     if is_pro_mode(st.session_state):
         detail = (failed.get("error") or "").strip()
@@ -3986,7 +4156,7 @@ def _render_status_strip(jobs: list) -> None:
 def _poll_running_jobs() -> None:
     """Keep progress visible across page switches; apply finished jobs when unpinned."""
     ensure_worker_started()
-    jobs = list_jobs(limit=15)
+    jobs = list_jobs(limit=_RECENT_JOBS)
     if "isolate_consumed_job_ids" not in st.session_state:
         consumed_ids = None
     else:
@@ -4015,6 +4185,24 @@ def _poll_running_jobs() -> None:
         jid = str(job.get("id") or "")
         fresh = read_status(jid) or job
         st.session_state["isolate_consumed_job_id"] = jid
+        # Record real wall time so future jobs on this machine get calibrated estimates.
+        try:
+            wall_sec = float(fresh.get("finished_at") or 0.0) - float(fresh.get("started_at") or 0.0)
+            audio_sec = float(fresh.get("audio_duration_sec") or 0.0)
+            if wall_sec > 0.5 and audio_sec > 0.5:
+                prior = dict(st.session_state.get("isolate_last_job_timing") or {})
+                prior.update(
+                    {
+                        "wall_sec": wall_sec,
+                        "audio_sec": audio_sec,
+                        "quality": fresh.get("quality") or prior.get("quality"),
+                        "device": fresh.get("device") or prior.get("device"),
+                        "model": fresh.get("model") or prior.get("model"),
+                    }
+                )
+                st.session_state["isolate_last_job_timing"] = prior
+        except (TypeError, ValueError):
+            pass
         # Promote draft → run tab always; load stems/picker only when auto-applying.
         open_mixer = apply_finished_job_poll_outcome(
             st.session_state,
@@ -4055,22 +4243,25 @@ def _poll_running_jobs() -> None:
     _render_status_strip(jobs)
 
 
-_JOB_ACTIVE_STATUSES = frozenset({"queued", "running", "paused", "pausing"})
-
-
 def _active_tab_job() -> dict | None:
     """The in-flight job that started from the open draft tab, if any."""
     tab = st.session_state.get(SHELL_TAB_KEY)
     if not (isinstance(tab, str) and is_new_draft_tab(tab)):
         return None
-    for job in list_jobs(limit=15):
+    waiting = None
+    for job in list_jobs(limit=_RECENT_JOBS):
         if str(job.get("origin_tab") or "") != tab:
             continue
         jid = str(job.get("id") or "")
         fresh = (read_status(jid) if jid else None) or job
-        if str(fresh.get("status") or "") in _JOB_ACTIVE_STATUSES:
+        status = str(fresh.get("status") or "")
+        if status == "running":
             return fresh
-    return None
+        if status in _JOB_ACTIVE_STATUSES:
+            # Newest first, so the last one seen is next in line. A batch shares
+            # its tab, and the card used to show the song at the back.
+            waiting = fresh
+    return waiting
 
 
 def _render_working_card() -> None:
@@ -4254,19 +4445,28 @@ def _mixer_and_downloads_fragment(
         )
 
 
+def _export_problem(exc: Exception, folder: Path) -> str:
+    """Why a save failed, and what to do about it."""
+    if isinstance(exc, OSError) and exc.errno != errno.ENOSPC:
+        return f"Could not save to {folder}. Choose another folder, then try again."
+    return f"Could not save. {format_job_error(str(exc))}"
+
+
 def _save_all_tracks(selected_stem_paths: dict[str, Path], export_root: Path, base_name: str, fmt: str) -> None:
     dest = export_song_dir(export_root, str(base_name))
     export_tracks_to_folder(selected_stem_paths, dest, str(base_name), fmt)
     st.session_state["isolate_last_export_path"] = str(dest)
-    st.success(f"Download finished. Saved to {dest}")
+    st.success(f"Saved to {dest}")
 
 
 def _save_current_mix(ready: str, export_root: Path, base_name: str, fmt: str) -> None:
     if fmt == "wav" and st.session_state.get("isolate_wav_48_24"):
         dest_dir = export_song_dir(export_root, str(base_name))
-        dest_file = write_wav_48_24(Path(ready), dest_dir / f"{base_name}_current_mix.wav")
+        dest_file = write_wav_48_24(
+            Path(ready), unused_path(dest_dir / f"{sanitize_export_name(base_name)}_current_mix.wav")
+        )
         st.session_state["isolate_last_export_path"] = str(dest_file.parent)
-        st.success(f"Download finished. Saved to {dest_file}")
+        st.success(f"Saved to {dest_file}")
         return
     dest_file = export_mix_to_folder(
         Path(ready),
@@ -4275,7 +4475,7 @@ def _save_current_mix(ready: str, export_root: Path, base_name: str, fmt: str) -
         fmt,
     )
     st.session_state["isolate_last_export_path"] = str(dest_file.parent)
-    st.success(f"Download finished. Saved to {dest_file}")
+    st.success(f"Saved to {dest_file}")
 
 
 def _download_format_widget() -> str:
@@ -4353,23 +4553,24 @@ def _render_downloads_panel(
                     st.warning("Could not open that folder.")
         # Only the tip for this computer: a Mac user has no Alt+Tab or zenity.
         switch_keys = "Cmd+Tab" if sys.platform == "darwin" else "Alt+Tab"
-        folder_hint = (
-            f"If the folder window is hidden, {switch_keys}. "
-            "Saving overwrites a same-named file."
-        )
+        folder_hint = f"If the folder window is hidden, press {switch_keys}."
         if sys.platform.startswith("linux"):
             folder_hint += " A missing zenity picker is treated as cancel."
         st.caption(folder_hint)
 
         st.divider()
         fmt = _download_format_widget()
-        if fmt == "wav":
+        if fmt == "wav" and is_pro_mode(st.session_state):
             st.checkbox(
                 "48 kHz / 24-bit WAV",
                 key="isolate_wav_48_24",
                 help="This saved file only. Listening speed and key stay as they are.",
             )
-        if st.button("Chord chart", key="isolate_chord_chart"):
+        if st.button(
+            "Chord chart",
+            key="isolate_chord_chart",
+            help="Save this song's chords and their times as a text file.",
+        ):
             from ui.library_song import chord_chart_text
 
             analysis_path = run_dir / "analysis.json"
@@ -4379,20 +4580,24 @@ def _render_downloads_panel(
                     payload = json.loads(analysis_path.read_text(encoding="utf-8"))
                     raw = payload.get("chords") if isinstance(payload, dict) else None
                     if isinstance(raw, list):
-                        chords = raw
+                        chords = apply_chord_edits(raw, load_project(run_dir)[0].get("edits"))
                 except json.JSONDecodeError:
                     chords = []
             if not chords:
-                st.caption("No chords in this run.")
+                st.caption("No chords found in this song.")
             else:
                 dest_dir = export_song_dir(export_root, str(base_name))
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                chart = dest_dir / f"{base_name}_chord_chart.txt"
-                chart.write_text(chord_chart_text(chords), encoding="utf-8")
-                st.success(f"Chord chart saved to {chart}")
+                chart = unused_path(dest_dir / f"{sanitize_export_name(str(base_name))}_chord_chart.txt")
+                try:
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    chart.write_text(chord_chart_text(chords), encoding="utf-8")
+                except OSError:
+                    st.error(f"Could not save the chord chart to {dest_dir}.")
+                else:
+                    st.success(f"Chord chart saved to {chart}")
         st.caption(
-            "Save current mix includes mute, solo, levels, pan, master, and Speed & Key. "
-            "Save all tracks stays original speed/key."
+            "Save current mix keeps your mute, solo, levels, pan and Speed & Key. "
+            "Save all tracks saves the original tracks."
         )
         save_col, mix_col = st.columns(2)
         with save_col:
@@ -4402,8 +4607,12 @@ def _render_downloads_panel(
                 key="isolate_save_tracks",
                 width="stretch",
             ):
-                with st.spinner(f"Converting tracks to {fmt}..."):
-                    _save_all_tracks(selected_stem_paths, export_root, str(base_name), fmt)
+                try:
+                    with st.spinner(f"Saving tracks as {fmt.upper()}…"):
+                        _save_all_tracks(selected_stem_paths, export_root, str(base_name), fmt)
+                except Exception as exc:
+                    logger.exception("Saving all tracks failed")
+                    st.error(_export_problem(exc, export_root))
         with mix_col:
             if st.button(
                 "Save current mix",
@@ -4443,15 +4652,19 @@ def _render_downloads_panel(
                                 "playbackSemitones": semis,
                             }
                         )
-                        _persist_project_from_mixer(
-                            run_dir, project_state, force=True
-                        )
+                        _persist_project_from_mixer(run_dir, project_state)
                 except Exception as exc:
                     st.session_state.pop("isolate_mix_ready", None)
                     st.session_state.pop("isolate_mix_fp", None)
-                    st.warning("Could not build current mix export.")
-                    with st.expander("Details"):
-                        st.exception(exc)
+                    logger.exception("Saving the current mix failed")
+                    st.error(_export_problem(exc, export_root))
+
+        from audio_to_tab.debug_telemetry import is_stem_telemetry_enabled
+
+        if is_stem_telemetry_enabled():
+            fp = hashlib.sha256(str(run_dir).encode()).hexdigest()[:10]
+            if saved := st.session_state.get(f"debug_last_export_{fp}"):
+                st.caption(f"Debug pack saved: {Path(str(saved)).name}")
 
 
 def _resolve_audio_for_job(choice: dict) -> tuple[Path | None, str | None]:
@@ -4825,8 +5038,10 @@ def _focus_mix_tab(rows: list[dict], run_dir: str) -> None:
 
 def _library_rows_available(browser_id: str | None) -> list[dict]:
     owner = browser_id if isinstance(browser_id, str) else None
-    owned = list_recent_runs("isolate", owner=owner)
-    unfiltered = owned if owned else list_recent_runs("isolate")
+    # Every song: one left out of these rows cannot be opened, so a tab or a Home
+    # click on it fell back to a different song.
+    owned = list_recent_runs("isolate", limit=None, owner=owner)
+    unfiltered = owned if owned else list_recent_runs("isolate", limit=None)
     recent = recent_runs_with_owner_fallback(owned, unfiltered)
     merged = merge_library_runs(recent, list_jobs(limit=30))
     usable: list[dict] = []
@@ -4871,6 +5086,20 @@ def _rename_listen_run() -> None:
         _persist_isolate_ui_state()
 
 
+_LIBRARY_MENU_KEY = "isolate_open_mix_from_library"
+_LIBRARY_CHOICE_KEY = "_isolate_library_choice"
+
+
+def _take_library_menu_choice() -> None:
+    """Note the picked song and empty the menu.
+
+    Only a callback may empty it: once the menu is drawn Streamlit refuses, which
+    made every pick an error page.
+    """
+    st.session_state[_LIBRARY_CHOICE_KEY] = st.session_state.get(_LIBRARY_MENU_KEY)
+    st.session_state[_LIBRARY_MENU_KEY] = ""
+
+
 def _render_listening_switcher(browser_id: str | None, rows: list[dict] | None = None) -> None:
     """Active mix header: rename + delete (open tabs live in the Moises strip)."""
     if rows is None:
@@ -4901,6 +5130,29 @@ def _render_listening_switcher(browser_id: str | None, rows: list[dict] | None =
     elif current:
         add_open_mix_tab(st.session_state, current)
 
+    # Load the chosen song before drawing its name and Delete button: drawn first,
+    # they named the last song while Delete already acted on this one.
+    chosen = str(st.session_state.get(LISTEN_PICKER_KEY) or "")
+    applied = st.session_state.get("isolate_listen_applied_dir")
+    if chosen and chosen != applied:
+        row = next((r for r in rows if str(r.get("run_dir")) == chosen), None)
+        if row is None:
+            st.caption("Those files are no longer available.")
+            st.session_state["isolate_listen_missing"] = str(chosen)
+            close_open_mix_tab(st.session_state, chosen)
+            st.session_state.pop(LISTEN_PICKER_KEY, None)
+            _rerun_scroll_top()
+            return
+        viewing_id = str(row.get("id") or chosen)
+        if _apply_library_row(row, viewing_mode=viewing_id, reopen_name=True):
+            _rerun_scroll_top()
+        else:
+            st.caption("Those files are no longer available.")
+            st.session_state["isolate_listen_missing"] = str(chosen)
+            close_open_mix_tab(st.session_state, chosen)
+            st.session_state.pop(LISTEN_PICKER_KEY, None)
+            _rerun_scroll_top()
+
     rename_dir = st.session_state.get(LISTEN_PICKER_KEY) or st.session_state.get(
         "isolate_listen_applied_dir"
     )
@@ -4926,40 +5178,41 @@ def _render_listening_switcher(browser_id: str | None, rows: list[dict] | None =
             )
             for r in rows
         }
-        open_choice = st.selectbox(
-            "Open…",
+        st.selectbox(
+            "Open another song",
             options=[""] + closed_options,
-            format_func=lambda d: "Open a mix from library…" if not d else labels.get(d, d),
-            key="isolate_open_mix_from_library",
+            format_func=lambda d: "Choose from your library…" if not d else labels.get(d, d),
+            key=_LIBRARY_MENU_KEY,
+            on_change=_take_library_menu_choice,
         )
+        open_choice = st.session_state.pop(_LIBRARY_CHOICE_KEY, None)
         if open_choice:
             add_open_mix_tab(st.session_state, open_choice)
-            st.session_state["isolate_open_mix_from_library"] = ""
             _focus_mix_tab(rows, open_choice)
             open_mix_shell(st.session_state)
             _rerun_scroll_top()
 
-    if "isolate_listen_name" not in st.session_state:
-        st.session_state["isolate_listen_name"] = (
-            st.session_state.get("isolate_base_name") or "tracks"
-        )
-    cols = st.columns([4, 1], vertical_alignment="bottom")
-    with cols[0]:
-        st.text_input(
-            label="Listening to",
-            key="isolate_listen_name",
-            on_change=_rename_listen_run,
-        )
-    with cols[1]:
+    # Sent on every run: the box is inside a closed menu, so whichever run was
+    # last before it opens is the one it shows.
+    st.session_state["isolate_listen_name"] = (
+        st.session_state.get("isolate_listen_name")
+        or st.session_state.get("isolate_base_name")
+        or "tracks"
+    )
+    st.text_input(
+        label="Song name",
+        key="isolate_listen_name",
+        on_change=_rename_listen_run,
+    )
+    # Its own row: beside the name, the popover left it 73 px and every label wrapped.
+    with st.container(horizontal=True):
         delete_clicked = _confirm_button(
-            "Delete run",
+            "Delete song",
             key="isolate_delete_listening",
-            confirm_label="Delete from disk",
-            confirm_help="Removes these separated tracks. No undo.",
-            width="stretch",
+            confirm_label="Move to Deleted",
+            confirm_help="You can recover this song from Deleted on Home.",
         )
 
-    chosen = str(st.session_state.get(LISTEN_PICKER_KEY) or "")
     if delete_clicked and chosen:
         deleted = delete_library_run(chosen)
         if deleted:
@@ -4983,30 +5236,11 @@ def _render_listening_switcher(browser_id: str | None, rows: list[dict] | None =
                 else:
                     _dismiss_last_mix_tab()
             _persist_isolate_ui_state()
+            st.session_state["isolate_flash"] = _DELETED_TRACKS_FLASH
             _rerun_scroll_top()
         else:
-            st.error("Could not delete that separation.")
+            st.error(_DELETE_FAILED_FLASH)
             return
-
-    applied = st.session_state.get("isolate_listen_applied_dir")
-    if chosen and chosen != applied:
-        row = next((r for r in rows if str(r.get("run_dir")) == chosen), None)
-        if row is None:
-            st.caption("Those files are no longer available.")
-            st.session_state["isolate_listen_missing"] = str(chosen)
-            close_open_mix_tab(st.session_state, chosen)
-            st.session_state.pop(LISTEN_PICKER_KEY, None)
-            _rerun_scroll_top()
-            return
-        viewing_id = str(row.get("id") or chosen)
-        if _apply_library_row(row, viewing_mode=viewing_id, reopen_name=True):
-            _rerun_scroll_top()
-        else:
-            st.caption("Those files are no longer available.")
-            st.session_state["isolate_listen_missing"] = str(chosen)
-            close_open_mix_tab(st.session_state, chosen)
-            st.session_state.pop(LISTEN_PICKER_KEY, None)
-            _rerun_scroll_top()
 
 
 def _render_moises_tab_strip(browser_id: str | None) -> None:
@@ -5038,6 +5272,7 @@ def _render_moises_tab_strip(browser_id: str | None) -> None:
     overlays = draft_tab_job_overlays(
         jobs,
         pending_open_ids=pending_open_job_ids(jobs, consumed_ids),
+        now=time.time(),
     )
     tab_payload = []
     for d in open_tabs:
@@ -5086,10 +5321,10 @@ def _render_moises_tab_strip(browser_id: str | None) -> None:
     st.session_state[MIX_TAB_EVENT_SEQ_KEY] = last_seq
     st.session_state.pop(MIX_TAB_NOTICE_KEY, None)
     if action == "home":
+        # The app's Home page. The upload form belongs to New tabs.
         save_active_draft_source(st.session_state)
-        open_home_shell(st.session_state)
         _persist_isolate_ui_state()
-        _rerun_scroll_top()
+        st.switch_page(str(Path(__file__).with_name("home.py")))
     elif action == "plus":
         open_new_draft_tab(st.session_state, fresh=True)
         _persist_isolate_ui_state()
@@ -5113,7 +5348,7 @@ def _render_moises_tab_strip(browser_id: str | None) -> None:
             }
             _rerun_scroll_top()
             return
-        # Close the strip only. Queue → Delete removes the run from disk.
+        # Close the strip only. Queue → Delete moves the run to Deleted.
         _close_mix_tab(rows, tab_id)
     elif action == "reorder" and tab_id:
         if move_open_mix_tab(st.session_state, tab_id, mix_tab_event_index(result)):
@@ -5277,7 +5512,7 @@ def _spec_for_batch_file(choice: dict, audio_path: Path) -> IsolateJobSpec:
         id=uuid.uuid4().hex,
         audio_path=str(audio_path),
         output_dir=str(run_output_dir()),
-        title=audio_path.stem,
+        title=upload_title(audio_path.name),
         model=choice["model"],
         quality=choice["quality"],
         device=choice["device"],
@@ -5417,6 +5652,9 @@ def _enqueue_upload_batch(
 
 def _try_enqueue_choice(choice: dict) -> None:
     """Queue the current Home form. Same checks as Separate tracks."""
+    if problem := disk_space_problem():
+        st.error(problem)
+        return
     uploads = choice.get("uploaded")
     live_batch = isinstance(uploads, list) and len(uploads) > 1
     batch_paths = _stored_batch_paths()
@@ -5495,7 +5733,8 @@ def _render_new_workspace(demucs_ok: bool) -> None:
             if st.button(
                 "Add to queue" if busy else "Separate tracks",
                 type="primary",
-                disabled=not demucs_ok or not has_source,
+                # A file that will not open is named on the page; Separate waits for another.
+                disabled=not demucs_ok or not has_source or bool(choice.get("file_problem")),
                 key="isolate_separate",
                 width="stretch",
             ):
@@ -5512,7 +5751,22 @@ def _render_choice_summary() -> None:
         stems = custom_stems_from_options(
             st.session_state.get("isolate_track_options") or []
         )
-        names = [CUSTOM_STEM_CHOICES[s] for s in stems]
+        lead_on, rhythm_on = guitar_split_tile_states(
+            st.session_state, guitar_selected="guitar" in stems
+        )
+        names: list[str] = []
+        for s in stems:
+            if s == "guitar":
+                if lead_on and rhythm_on:
+                    names.extend(["Lead guitar", "Rhythm guitar"])
+                elif rhythm_on:
+                    names.append("Rhythm guitar")
+                elif lead_on:
+                    names.append("Lead guitar")
+                else:
+                    names.append(CUSTOM_STEM_CHOICES[s])
+            else:
+                names.append(CUSTOM_STEM_CHOICES[s])
         outcome_label = f"Custom · {', '.join(names)}" if names else "Custom"
     st.caption(f"You get: **{outcome_label}**")
 
@@ -5526,15 +5780,15 @@ def _render_mixer_region_caption(base_name: str) -> None:
         source_kind=st.session_state.get("isolate_source_kind"),
         source_fingerprint=st.session_state.get("isolate_results_source_fp"),
     )
-    st.caption(
-        format_source_caption(
-            base_name,
-            kind,
-            filename=filename,
-            region_label=region_caption if isinstance(region_caption, str) else None,
-            clip_length=float(clip_length) if clip_length is not None else None,
-        )
+    caption = format_source_caption(
+        base_name,
+        kind,
+        filename=filename,
+        region_label=region_caption if isinstance(region_caption, str) else None,
+        clip_length=float(clip_length) if clip_length is not None else None,
     )
+    # The name is in the field above and over the mixer already.
+    st.caption("From " + caption.partition("** · ")[2])
 
 
 def _load_parent_config(run_dir: Path) -> dict:
@@ -5611,22 +5865,24 @@ def _render_reseparate_panel(
     frame = st.expander("Break down a stem (re-separate)", expanded=False) if framed else st.container()
     with frame:
         st.caption(
-            "Re-run the separator on one existing stem to break out more "
-            "instruments without reprocessing the whole track. On success the "
-            "source stem is replaced in the mixer by its new sub-stems."
+            "Split one track into the instruments inside it. "
+            "The new tracks replace it in the mixer."
         )
         if not parent_config:
-            st.caption("Parent run has no saved separator config. Using defaults.")
-        for stem_id in sort_stem_names(stem_paths.keys()):
-            if stem_id == "metronome":
-                continue
-            label = stem_label_for_id(stem_id)
-            if st.button(
-                f"Break down {label}",
-                key=f"reseparate_{run_fp}_{stem_id}",
-                help=f"Separate `{stem_id}` again into sub-stems.",
-            ):
-                _enqueue_reseparate_job(stem_id, stem_paths[stem_id], run_dir, parent_config)
+            st.caption("This song has no saved separation settings. Using the defaults.")
+        with st.container(horizontal=True):
+            for stem_id in sort_stem_names(stem_paths.keys()):
+                if stem_id == "metronome":
+                    continue
+                label = stem_label_for_id(stem_id)
+                if st.button(
+                    f"Break down {label}",
+                    key=f"reseparate_{run_fp}_{stem_id}",
+                    help=f"Split {label} into the instruments inside it.",
+                ):
+                    _enqueue_reseparate_job(
+                        stem_id, stem_paths[stem_id], run_dir, parent_config
+                    )
 
 
 def sidebar_chord_visible(shell: str, run_dir: str | None, analysis: dict | None) -> bool:
@@ -5684,13 +5940,16 @@ _SIDEBAR_CHORD_HTML = """
   }
   .att-sidebar-chord-symbol {
     margin-top: 4px;
-    color: var(--color-accent-primary, #F6AD49);
+    color: var(--color-text-heading, var(--color-text-primary, #F6AD49)); /* Amber on Dark, navy on Light. */
     font-weight: 750;
     font-size: 1.8rem;
     line-height: 1;
   }
   .att-sidebar-chord-diagram {
     width: 168px;
+    /* Reserve the diagram (CHORD_DIAGRAM_LAYOUT) before the first chord posts,
+       so the disclaimer below does not jump down. */
+    aspect-ratio: 108 / 112;
   }
   .att-sidebar-chord-diagram .chord-diagram {
     width: 168px;
@@ -5714,41 +5973,11 @@ _SIDEBAR_CHORD_HTML = """
     font-size: 10px;
     font-weight: 700;
   }
-  .att-sidebar-chord-disclaimer {
-    box-sizing: border-box;
-    width: 100%;
-    margin-top: 12px;
-    padding: 8px 10px;
-    border: 1px solid var(--color-border-subtle, rgba(168, 184, 204, 0.28));
-    border-left: 3px solid var(--color-accent-primary, #F6AD49);
-    border-radius: 8px;
-    background: var(--color-bg-raised, #2A4467);
-    color: var(--color-accent-primary, #F6AD49);
-    text-align: left;
-  }
-  .att-sidebar-chord-disclaimer-lead {
-    display: block;
-    font-size: 0.8rem;
-    font-weight: 600;
-    line-height: 1.2;
-  }
-  .att-sidebar-chord-disclaimer-body {
-    display: block;
-    margin-top: 4px;
-    color: var(--color-text-primary, #F4F7FB);
-    font-size: 0.72rem;
-    font-weight: 500;
-    line-height: 1.35;
-  }
 </style>
 <div class="att-sidebar-chord">
-  <div class="att-sidebar-chord-eyebrow">Chord</div>
+  <div class="att-sidebar-chord-eyebrow" title="Chord names can be wrong.">Chord estimate</div>
   <div class="att-sidebar-chord-symbol" aria-live="polite"></div>
   <div class="att-sidebar-chord-diagram"></div>
-  <div class="att-sidebar-chord-disclaimer" role="note">
-    <strong class="att-sidebar-chord-disclaimer-lead">Not reliable</strong>
-    <span class="att-sidebar-chord-disclaimer-body">Rough guide. Chord names can be wrong.</span>
-  </div>
 </div>
 """
 
@@ -5793,6 +6022,311 @@ def _render_sidebar_chord() -> None:
         st.html(card, unsafe_allow_javascript=True)
 
 
+@st.cache_data(show_spinner=False, max_entries=16)
+def _cached_quick_autopsy(run_dir_str: str, stamp_key: str) -> dict:
+    from audio_to_tab.debug_telemetry import compute_quick_split_autopsy
+
+    del stamp_key
+    return compute_quick_split_autopsy(Path(run_dir_str))
+
+
+def _autopsy_stamp(run_dir: Path, stem_paths: dict[str, Path]) -> str:
+    parts: list[str] = []
+    for name in ("guitar", "lead_guitar", "rhythm_guitar"):
+        p = stem_paths.get(name) or (run_dir / f"{name}.wav")
+        if p.is_file():
+            try:
+                parts.append(f"{name}:{p.stat().st_mtime_ns}")
+            except OSError:
+                pass
+    diag = run_dir / "guitar_split_diagnostics.json"
+    if diag.is_file():
+        try:
+            parts.append(f"diag:{diag.stat().st_mtime_ns}")
+        except OSError:
+            pass
+    return "|".join(parts)
+
+
+def _export_debug_bundle_to_downloads(
+    run_dir: Path,
+    base_name: str,
+    artifacts_map: dict,
+    *,
+    note: str = "",
+    focus_ts: str = "",
+    include_probes: bool = True,
+    scope: str = "general",
+    use_basic_pitch: bool | None = None,
+) -> Path:
+    from audio_to_tab.debug_telemetry import export_run_debug_bundle
+
+    dest_dir = export_song_dir(_resolved_export_dir(), str(base_name))
+    live_state = dict(st.session_state.get("isolate_mixer_state") or {})
+    bp_flag = (scope == "lead_rhythm") if use_basic_pitch is None else bool(use_basic_pitch)
+    res = export_run_debug_bundle(
+        run_dir,
+        export_dir=dest_dir,
+        data_dir=DATA_DIR,
+        base_name=str(base_name),
+        artifacts=artifacts_map,
+        live_mixer_state=live_state,
+        ui_session_summary={
+            "active_page": "isolate",
+            "ui_mode": st.session_state.get(UI_MODE_KEY),
+        },
+        tester_note=note,
+        focus_timestamp=focus_ts,
+        include_audio_probes=include_probes,
+        use_basic_pitch=bp_flag,
+        scope="lead_rhythm" if scope == "lead_rhythm" else "general",
+    )
+    exported = Path(str(res.get("exported_path") or res.get("bundle_path")))
+    open_path_in_os(exported.parent)
+    fp = hashlib.sha256(str(run_dir).encode()).hexdigest()[:10]
+    st.session_state[f"debug_last_export_{fp}"] = str(exported)
+    st.session_state["debug_last_pack_path"] = str(exported)
+    return exported
+
+
+def _render_debug_inspector_panel(
+    stem_paths: dict[str, Path],
+    run_dir: Path,
+    artifacts_map: dict,
+    *,
+    base_name: str,
+) -> None:
+    from audio_to_tab.debug_telemetry import (
+        build_general_pipeline_steps,
+        collect_all_run_artifacts,
+        collect_environment_and_jobs_snapshot,
+    )
+
+    fp = hashlib.sha256(str(run_dir).encode()).hexdigest()[:10]
+    scope_labels = {
+        "general": "General",
+        "lead_rhythm": "Lead / Rhythm",
+    }
+    scope_key = f"dbg_inspector_scope_{fp}"
+    if scope_key not in st.session_state:
+        saved_scope = st.session_state.get("debug_pack_scope")
+        st.session_state[scope_key] = saved_scope if saved_scope in scope_labels else "general"
+    scope = st.segmented_control(
+        "View",
+        options=list(scope_labels),
+        format_func=lambda k: scope_labels[k],
+        key=scope_key,
+        label_visibility="collapsed",
+    )
+    scope = scope if scope in scope_labels else "general"
+
+    autopsy = _cached_quick_autopsy(str(run_dir), _autopsy_stamp(run_dir, stem_paths))
+    diag = autopsy.get("diagnostics_summary") or {}
+    duty = autopsy.get("duty_cycle") or {}
+    flags = autopsy.get("anomaly_flags") or []
+
+    if scope == "general":
+        all_arts = collect_all_run_artifacts(run_dir, artifacts_map)
+        env_snap = collect_environment_and_jobs_snapshot(
+            DATA_DIR,
+            ui_session_summary={
+                "active_page": "isolate",
+                "ui_mode": st.session_state.get(UI_MODE_KEY),
+                "debug_scope": "general",
+                "live_mixer_state": dict(st.session_state.get("isolate_mixer_state") or {}),
+            },
+        )
+        jobs = env_snap.get("recent_jobs") or []
+        matching_job = next(
+            (
+                j
+                for j in jobs
+                if j.get("run_dir_basename") == run_dir.name
+                or j.get("output_dir_basename") == run_dir.name
+            ),
+            jobs[0] if jobs else None,
+        )
+        steps = build_general_pipeline_steps(
+            run_dir,
+            artifacts=all_arts,
+            env_snapshot=env_snap,
+            matching_job=matching_job,
+            autopsy=autopsy,
+        )
+        ok_n = sum(1 for s in steps if s.get("status") == "ok")
+        warn_n = sum(1 for s in steps if s.get("status") == "warning")
+        fail_n = sum(1 for s in steps if s.get("status") == "failed")
+        summary = [f"{ok_n} ok"]
+        if warn_n:
+            summary.append(f"{warn_n} warning" + ("s" if warn_n != 1 else ""))
+        if fail_n:
+            summary.append(f"{fail_n} failed")
+        st.caption(" · ".join(summary))
+        for stp in steps:
+            tag = str(stp.get("status") or "ok")
+            dur_txt = f" · {stp['duration_sec']}s" if stp.get("duration_sec") is not None else ""
+            detail = (stp.get("errors") or stp.get("warnings") or [""])[0]
+            metrics = stp.get("metrics") if isinstance(stp.get("metrics"), dict) else {}
+            metric_bits = []
+            for key, value in metrics.items():
+                if isinstance(value, bool) or value in (None, "", [], {}):
+                    continue
+                if isinstance(value, (int, float)):
+                    metric_bits.append(f"{key} {value}")
+                elif isinstance(value, str) and len(value) <= 48:
+                    metric_bits.append(f"{key} {value}")
+                if len(metric_bits) >= 4:
+                    break
+            line = f"Step {stp['step_number']} · {stp['title']} — {tag}{dur_txt}"
+            if detail:
+                line = f"{line}: {detail}"
+            elif metric_bits:
+                line = f"{line} · {', '.join(metric_bits)}"
+            st.caption(line)
+    else:
+        split_diag = _load_guitar_split_diagnostics(artifacts_map)
+        method = str(diag.get("method") or split_diag.get("method") or "none")
+        reason = str(
+            diag.get("reason_code")
+            or split_diag.get("reason_code")
+            or diag.get("outcome")
+            or "n/a"
+        )
+        user_message = str(split_diag.get("user_message") or diag.get("reason") or "")
+        st.caption(f"{method} · {reason}")
+        if user_message:
+            st.caption(user_message)
+        st.caption(
+            f"Guitar {autopsy.get('guitar_rms_dbfs', 'n/a')} dBFS · "
+            f"{autopsy.get('duration_sec', 'n/a')} s · "
+            f"corr {autopsy.get('guitar_corr_lr', 'n/a')} · "
+            f"side/mid {autopsy.get('guitar_side_to_mid_ratio', 'n/a')}"
+        )
+        feat = split_diag.get("features") if isinstance(split_diag.get("features"), dict) else {}
+        melody = feat.get("melody") if isinstance(feat.get("melody"), dict) else {}
+        gate_bits = []
+        if feat.get("minority_energy_share") is not None:
+            gate_bits.append(f"quieter part {float(feat['minority_energy_share']) * 100:.1f}%")
+        if feat.get("level_gap_db") is not None:
+            gate_bits.append(f"level gap {feat['level_gap_db']} dB")
+        if melody.get("vocal_overlap") is not None:
+            gate_bits.append(f"vocal overlap {melody['vocal_overlap']}")
+        if melody.get("refused"):
+            gate_bits.append(f"note mask refused: {melody['refused']}")
+        if melody.get("lead_energy_share") is not None:
+            gate_bits.append(f"lead share {float(melody['lead_energy_share']) * 100:.1f}%")
+        if gate_bits:
+            st.caption(" · ".join(gate_bits))
+        if autopsy.get("has_split"):
+            l_pct = float(autopsy.get("lead_energy_share") or 0.0) * 100.0
+            r_pct = float(autopsy.get("rhythm_energy_share") or 0.0) * 100.0
+            st.caption(
+                f"Lead {l_pct:.1f}% / Rhythm {r_pct:.1f}% · "
+                f"ratio {autopsy.get('energy_ratio_db', 'n/a')} dB · "
+                f"playing gap {autopsy.get('playing_level_gap_db', 'n/a')} dB"
+            )
+            st.caption(
+                f"Duty: both {duty.get('both_active_pct', 0)}% · "
+                f"lead only {duty.get('lead_only_pct', 0)}% · "
+                f"rhythm only {duty.get('rhythm_only_pct', 0)}% · "
+                f"residual {autopsy.get('reconstruction_residual_ratio', 'n/a')}"
+            )
+        for fl in flags:
+            st.caption(f"{fl.get('code')}: {fl.get('summary')}")
+
+    note_key = f"dbg_main_note_{fp}"
+    if note_key not in st.session_state and st.session_state.get("debug_agent_user_note"):
+        st.session_state[note_key] = str(st.session_state["debug_agent_user_note"])
+    ts_col, note_col = st.columns([1, 2])
+    with ts_col:
+        focus_ts = st.text_input(
+            "Focus timestamp",
+            placeholder="0:20",
+            key=f"dbg_main_ts_{fp}",
+        )
+    with note_col:
+        note = st.text_area(
+            "What went wrong?",
+            placeholder="Optional note for AGENT_REPORT.md",
+            height=68,
+            key=note_key,
+        )
+
+    opt1, opt2 = st.columns(2)
+    with opt1:
+        include_probes = st.checkbox(
+            "Include audio probe clips",
+            value=True,
+            key=f"dbg_main_probes_{fp}",
+        )
+    with opt2:
+        include_bp = st.checkbox(
+            "Include Basic Pitch re-trace",
+            value=(scope == "lead_rhythm"),
+            key=f"dbg_main_bp_{fp}",
+        )
+
+    if st.button(
+        "Download Debug Pack",
+        key=f"dbg_main_export_{fp}",
+        type="primary",
+        width="stretch",
+    ):
+        try:
+            with st.spinner("Packing debug pack…"):
+                _export_debug_bundle_to_downloads(
+                    run_dir,
+                    base_name,
+                    artifacts_map,
+                    note=note,
+                    focus_ts=focus_ts,
+                    include_probes=include_probes,
+                    scope=scope,
+                    use_basic_pitch=include_bp,
+                )
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Debug export failed: {exc}")
+
+    if "guitar" in stem_paths and st.button(
+        "Re-run Lead/Rhythm split",
+        key=f"dbg_main_resplit_{fp}",
+        width="stretch",
+    ):
+        with st.spinner("Re-running lead/rhythm split…"):
+            res = split_mixer_guitar_lead_rhythm(stem_paths=stem_paths, run_dir=run_dir)
+        if res.ok:
+            st.session_state["isolate_artifacts"] = merge_artifact_updates(
+                st.session_state.get("isolate_artifacts") or artifacts_map,
+                res.artifact_updates,
+            )
+            invalidate_mixer_playback(st.session_state)
+            st.rerun()
+        else:
+            st.error(res.message)
+
+    if saved := st.session_state.get(f"debug_last_export_{fp}"):
+        p = Path(str(saved))
+        st.caption(f"Saved {p.name}")
+        if p.is_file():
+            st.download_button(
+                "Save a copy",
+                data=p.read_bytes(),
+                file_name=sanitize_export_name(p.stem) + ".zip",
+                mime="application/zip",
+                key=f"dbg_main_browser_dl_{fp}",
+            )
+
+    with st.expander("Diagnostics JSON", expanded=False):
+        st.json(
+            {
+                "split_diagnostics": _load_guitar_split_diagnostics(artifacts_map),
+                "guitar_stem_quality": load_guitar_stem_quality(artifacts_map),
+                "bass_bleed": _load_bass_bleed_diagnostics(artifacts_map),
+            }
+        )
+
+
 def _render_mixer_workspace(browser_id: str | None) -> None:
     _render_sidebar_chord()
     owner = browser_id if isinstance(browser_id, str) else None
@@ -5804,8 +6338,15 @@ def _render_mixer_workspace(browser_id: str | None) -> None:
         ):
             _rerun_scroll_top()
 
+    # Streamlit rebuilds an iframe whose page position changes, which reloads the
+    # mixer and stops playback. Everything that comes and goes above it lives here.
+    # Everything about the song that is not playing it lives in one menu.
+    head = st.container(key="isolate_mix_head")
+    with head, st.container(key="isolate_song_options"):
+        song_menu = st.popover("Song options", icon=":material/more_horiz:")
     if rows:
-        _render_listening_switcher(owner, rows)
+        with head, song_menu:
+            _render_listening_switcher(owner, rows)
 
     artifacts_map = st.session_state.get("isolate_artifacts")
     stem_paths = _stem_paths_from_artifacts(artifacts_map or {})
@@ -5813,7 +6354,7 @@ def _render_mixer_workspace(browser_id: str | None) -> None:
         if not rows:
             st.caption("No tracks yet.")
         else:
-            st.caption("Pick a run above.")
+            st.caption("Pick a song from Song options.")
         return
 
     pro = is_pro_mode(st.session_state)
@@ -5831,7 +6372,8 @@ def _render_mixer_workspace(browser_id: str | None) -> None:
     bass_bleed = _load_bass_bleed_diagnostics(artifacts_map)
 
     if pro:
-        _render_mixer_region_caption(base_name)
+        with head, song_menu:
+            _render_mixer_region_caption(base_name)
 
     # Mixer first. Guitar fix-up and re-separate used to sit above it, so the
     # result people waited minutes for was below two panels of repair tooling.
@@ -5841,14 +6383,17 @@ def _render_mixer_workspace(browser_id: str | None) -> None:
     # Lead/Rhythm: say what happened, offer the split on finished songs, and show
     # either Lead + Rhythm or the single Guitar (never all three: double guitar).
     weights_diag = _load_json_artifact(artifacts_map or {}, "guitar_weights_diagnostics")
-    if weights_diag.get("fallback"):
-        st.info(
-            str(weights_diag.get("user_message") or "Standard guitar weights were used."),
-            icon=":material/info:",
-        )
-    lr_view = _render_guitar_split_controls(stem_paths, run_dir, artifacts_map or {})
+    with head, song_menu:
+        if weights_diag.get("fallback"):
+            st.info(
+                str(weights_diag.get("user_message") or "Standard guitar weights were used."),
+                icon=":material/info:",
+            )
+        lr_view = _render_guitar_split_controls(stem_paths, run_dir, artifacts_map or {})
     mixer_stem_paths = mixer_stems_for_view(stem_paths, lr_view)
-    mixer_media_urls, mixer_download_urls = register_mixer_media(mixer_stem_paths)
+    mixer_media_urls, mixer_download_urls = register_mixer_media(
+        mixer_stem_paths, keep_bytes=mixer_decode_cache_mb(probe_ram_gb()) > 0
+    )
     st.session_state[_DOWNLOAD_STAMPS_KEY] = media_stamps(mixer_stem_paths)
     # Register the tab PDF during the full-page run. Fragment-scoped media can be
     # garbage-collected on a later fragment rerun, breaking the link.
@@ -5876,11 +6421,15 @@ def _render_mixer_workspace(browser_id: str | None) -> None:
         artifacts_map=artifacts_map or {},
         bass_bleed=bass_bleed,
         pro=pro,
+        base_name=base_name,
     )
 
 
 MIX_TOOL_KEY = "isolate_mix_tool"
+# Off with the sidebar link in app.py, until its tabs can be trusted.
+TAB_PDF_OFFERED = False
 _MIX_TOOL_LABELS = {
+    "debug": "Debug",
     "guitar": "Guitar tools",
     "studio": "Song studio",
     "tracks": "Add tracks",
@@ -5896,6 +6445,7 @@ def _render_mix_tools(
     artifacts_map: dict,
     bass_bleed: dict,
     pro: bool,
+    base_name: str = "stems",
 ) -> None:
     """Everything after the mixer behind one selector, one panel at a time.
 
@@ -5903,23 +6453,28 @@ def _render_mix_tools(
     stack under the mixer as separate panels (I-635). Lite and Pro share this;
     Pro adds re-separate.
     """
+    from audio_to_tab.debug_telemetry import is_stem_telemetry_enabled
+
     carry_path, carry_name, carry_is_stem = resolve_tab_pdf_carry_from_isolate(
         st.session_state
     )
-    options = ["guitar", "studio", "tracks"]
+    # Song studio (trims, clips, buses, MIDI) is a Pro tool; in Lite it was a
+    # wall of studio terms under a first song.
+    options = ["guitar", "studio", "tracks"] if pro else ["guitar", "tracks"]
     if "guitar" not in stem_paths:
         options.remove("guitar")
     if pro:
         options.append("reseparate")
-    if carry_path:
+    if carry_path and TAB_PDF_OFFERED:
         options.append("tab_pdf")
-    flagged = bool(bass_bleed.get("flagged")) and "guitar" in options
-    # A flagged guitar opens Guitar tools once per run, as the fix-up
-    # expander used to; after that the user's choice wins.
-    opened_key = f"_isolate_mix_tool_autoopened_{run_dir.name}"
-    if flagged and not st.session_state.get(opened_key):
-        st.session_state[opened_key] = True
-        st.session_state[MIX_TOOL_KEY] = "guitar"
+    debug_on = is_stem_telemetry_enabled()
+    if debug_on:
+        options = ["debug", *options]
+    else:
+        st.session_state.pop("_debug_tool_auto_opened", None)
+    # Never opened for the user: on a first song it was a wall of engine terms.
+    # De-bleed works from the bass track, so without one there is nothing to offer.
+    can_debleed = bool(bass_bleed.get("flagged")) and "guitar" in options and "bass" in stem_paths
     if st.session_state.get(MIX_TOOL_KEY) not in (None, *options):
         st.session_state.pop(MIX_TOOL_KEY, None)
     tool = st.segmented_control(
@@ -5930,14 +6485,23 @@ def _render_mix_tools(
     )
     if tool is not None:
         _render_mix_tool_panel(
-            tool, stem_paths, run_dir, artifacts_map, bass_bleed, carry=(carry_path, carry_name, carry_is_stem)
+            tool,
+            stem_paths,
+            run_dir,
+            artifacts_map,
+            bass_bleed,
+            carry=(carry_path, carry_name, carry_is_stem),
+            base_name=base_name,
         )
-    # Below the panel, so switching tools never pushes the panel down. Lite gets
-    # plain words; the engine's measurement is Pro detail.
-    if flagged and tool != "guitar":
-        if pro:
-            reason = bass_bleed.get("reason", "this track may contain extra bass bleed")
-            st.caption(f"Guitar check: {reason}. Open **Guitar tools** to adjust without re-separating.")
+    # Below the panel, so switching tools never pushes the panel down. Pro gets
+    # the measurement; the engine's own reason is for the diagnostics file.
+    if can_debleed and tool != "guitar":
+        share = bass_bleed.get("low_band_energy_share")
+        if pro and isinstance(share, (int, float)):
+            st.caption(
+                f"The guitar track looks bass-heavy (low-end share {share:.2f}). "
+                "**Guitar tools** can clean it up without separating again."
+            )
         else:
             st.caption(
                 "The guitar track may carry some bass. **Guitar tools** can clean it up "
@@ -5953,10 +6517,15 @@ def _render_mix_tool_panel(
     bass_bleed: dict,
     *,
     carry: tuple[str, str, bool],
+    base_name: str = "stems",
 ) -> None:
     carry_path, carry_name, carry_is_stem = carry
     with st.container(border=True, key="isolate_mix_tool_panel"):
-        if tool == "guitar":
+        if tool == "debug":
+            _render_debug_inspector_panel(
+                stem_paths, run_dir, artifacts_map, base_name=base_name
+            )
+        elif tool == "guitar":
             _render_guitar_split_offer(stem_paths, run_dir, artifacts_map)
             _render_guitar_fixup_panel(
                 stem_paths, run_dir, artifacts_map, bass_bleed, framed=False
@@ -6028,7 +6597,10 @@ def _render_file_ready_banner() -> None:
 def main() -> None:
     # Title scrolls away. Home|mix|+ with Queue/Refresh stay pinned.
     # Status / flash / banners paint below so they never split the sticky surface.
-    st.title("Audio Isolation", anchor=False, help=PAGE_TITLE_HELP)
+    # Keyed so app.py can set the page padding as soon as the title paints.
+    with st.container(key="isolate_page_title"):
+        st.title("Audio Isolation", anchor=False, help=PAGE_TITLE_HELP)
+    prewarm_desktop_probe()
 
     if not shutil.which("ffmpeg"):
         st.error(
@@ -6062,25 +6634,30 @@ def main() -> None:
     with st.container(key="isolate_sticky_chrome"):
         # The global overlay is nav-only (app.py). Job state belongs to the status
         # strip below, which stays non-blocking because the app remains usable.
-        # Always mount this 0-height iframe so its slot never appears/disappears.
+        # Always mount this empty script so its slot never appears/disappears.
         _scroll_main_to_top(isolate_scroll_top_token(st.session_state))
 
         owner = browser_id if isinstance(browser_id, str) else None
+        # Refresh is Pro only: new users read it as "this app needs refreshing",
+        # and finished jobs already show up on their own.
+        pro = is_pro_mode(st.session_state)
         # Tabs flex; Queue/Refresh keep readable min widths via app.py CSS.
-        tabs_col, queue_col, refresh_col = st.columns(
-            [6, 1.35, 1.2], vertical_alignment="center"
+        columns = st.columns(
+            [6, 1.35, 1.2] if pro else [7.2, 1.35], vertical_alignment="center"
         )
-        with tabs_col:
+        with columns[0]:
             _mix_tab_strip_fragment(owner)
-        with queue_col:
+        with columns[1]:
             _queue_header_fragment()
-        with refresh_col:
-            refresh_clicked = st.button(
-                "Refresh",
-                key="isolate_refresh",
-                help="Reload this mix and the library from disk",
-                width="stretch",
-            )
+        refresh_clicked = False
+        if pro:
+            with columns[2]:
+                refresh_clicked = st.button(
+                    "Refresh",
+                    key="isolate_refresh",
+                    help="Reload this mix and the library from disk",
+                    width="stretch",
+                )
         if refresh_clicked:
             _refresh_isolate_from_disk(browser_id)
         _render_busy_tab_close_prompt(owner)

@@ -6,7 +6,8 @@ app excludes it. Folder picking uses osascript / PowerShell / zenity.
 Caveats for callers/UX:
 - The native dialog can appear behind a pywebview window; tell users to Alt+Tab.
 - Linux without zenity: ``choose_export_dir`` returns None (same as cancel).
-- ``convert_audio`` / export helpers overwrite an existing same-named file (ffmpeg ``-y``).
+- The export helpers never replace a file: a taken name becomes "Song (2).mp3".
+  ``convert_audio`` itself writes where it is told (ffmpeg ``-y``).
 - ``open_path_in_os`` opens the folder (or the file's parent), not a file-select highlight.
 """
 
@@ -38,6 +39,17 @@ def sanitize_export_name(name: str) -> str:
 
 def export_song_dir(export_root: Path, base_name: str) -> Path:
     return Path(export_root) / sanitize_export_name(base_name)
+
+
+def unused_path(path: Path) -> Path:
+    """``path``, or the first "name (2).ext" nothing is using yet."""
+    path = Path(path)
+    candidate = path
+    number = 2
+    while candidate.exists():
+        candidate = path.with_name(f"{path.stem} ({number}){path.suffix}")
+        number += 1
+    return candidate
 
 
 def copy_tracks_to_folder(
@@ -164,20 +176,22 @@ def export_tracks_to_folder(
     """Convert selected stems into ``dest_dir`` as ``fmt``. Returns the folder."""
     dest_dir = _export_dest_dir(dest_dir)
     prefix = sanitize_export_name(base_name)
-    for name, src in stem_paths.items():
-        src_path = Path(src)
-        if not src_path.is_file():
-            continue
-        target = dest_dir / f"{prefix}_{name}.{fmt}"
-        convert_audio(src_path, target, fmt)
+    sources = {name: Path(src) for name, src in stem_paths.items() if Path(src).is_file()}
+    # One number for the whole set, so its tracks stay recognisable together.
+    tag, number = "", 2
+    while any((dest_dir / f"{prefix}_{name}{tag}.{fmt}").exists() for name in sources):
+        tag = f" ({number})"
+        number += 1
+    for name, src_path in sources.items():
+        convert_audio(src_path, dest_dir / f"{prefix}_{name}{tag}.{fmt}", fmt)
     return dest_dir
 
 
 def export_mix_to_folder(mix_path: Path, dest_dir: Path, filename: str, fmt: str = "wav") -> Path:
     """Convert the current mix into ``dest_dir`` as ``fmt``. Returns the file."""
     dest_dir = _export_dest_dir(dest_dir)
-    dest = dest_dir / sanitize_export_name(Path(filename).stem)
-    dest = dest.with_suffix("." + fmt)
+    # Not with_suffix: it reads "feat. Someone" as an extension and cuts it off.
+    dest = unused_path(dest_dir / f"{sanitize_export_name(Path(filename).stem)}.{fmt}")
     convert_audio(Path(mix_path), dest, fmt)
     return dest
 

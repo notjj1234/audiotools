@@ -139,6 +139,13 @@ Listen. Do not chase an SDR number. Four clips, rights-cleared, local only (do n
 3. A looping riff under a line that keeps changing, heard only with `ATT_LR_ALLOW_REPETITION=1` on a local run. Pass if the loop and the line are easier to practice than the unsplit stem and neither stem is mostly clicks. Fail, and leave the flag off, if the split breaks the rhythm.
 4. Two similar guitars, both near the center, both playing. Pass only if the app keeps one Guitar track and shows the centered-guitar sentence (“Both guitars are in the center and playing at the same time.”). A split on this clip is a failure.
 
+Home-style clips, same pass rule: easier to practice than the unsplit guitar, and a one-guitar song stays one Guitar. Do not change `MELODY_MIN_ACTIVE_SHARE` or the note-mask rolloff from this listen. No row in [RESULTS.md](RESULTS.md) until a person has listened. Repetition stays off.
+
+5. Clean electric, both parts centered, a higher line over chords.
+6. Distorted electric, both parts centered, a higher line over chords.
+7. Acoustic, one guitar only. Pass only if it stays one Guitar track.
+8. Phone or a centered bounce of two guitars in the same range. Pass only if it stays one Guitar track.
+
 A pass on clip 3 does not allow clip 4 to split. `+0.31 dB` on the guitar finetune is a single-stem comparison, not a lead-versus-rhythm result.
 
 ### Binary pass (challenger vs current DSP)
@@ -206,7 +213,9 @@ python eval/lead_rhythm/score_lead_rhythm.py --no-basic-pitch --note "synthetic 
 - Else try **midside** (Mid/Side — centered lead + wide rhythm) before register.
 - Else try **register** (STFT low/high soft masks) before spectral.
 - **Spectral (HPSS)** is diagnostics-only: never emits Lead/Rhythm unless `allow_spectral_emit` (quarantine — HPSS ≠ Lead/Rhythm).
-- **Always emit** `lead_guitar` + `rhythm_guitar` whenever a Demucs `guitar` stem exists (best-effort). Low-confidence / forced emits set `forced_emit` / `low_confidence` in diagnostics; labels may be inaccurate.
+- A high-versus-low register cut (about 400 Hz) stays **withheld** in every emit mode (`register_withheld`). It is never written as `lead_guitar` / `rhythm_guitar`.
+- `best_effort` may still emit a left/right or center-versus-wide split that missed the confidence gate. Low-confidence emits set `forced_emit` / `low_confidence` in diagnostics; labels may be inaccurate.
+- Centered simultaneous guitars that are similar in register stay **one Guitar track** in every emit mode, including `best_effort`.
 - Long HPSS/register tails are **silence-padded**, never duplicated mono into both streams.
 - Quality presets affect Demucs only; Lead/Rhythm post-process is independent of quality.
 - Threshold changes require a new row in [RESULTS.md](RESULTS.md) (local-only, gitignored).
@@ -243,10 +252,10 @@ under **best_effort** emit mode only).
 | Mild/no hard pan, genuinely distinct lead + rhythm | `outcome=lead_rhythm`, `method=spatial`, pitch-divergence evidence |
 | Centered lead + wide-panned rhythm | Prefer `method=midside`; emit Lead+Rhythm |
 | Mono or highly correlated L/R single guitar | `outcome=ambiguous`, no LR WAVs; combined Guitar kept |
-| Centered overlapping lead+rhythm (dead center, L≡R) | `outcome=ambiguous` (confident); best_effort may force emit with warning |
+| Centered overlapping lead+rhythm (dead center, L≡R) | `outcome=ambiguous` and one Guitar track in every emit mode; refusal is not a missed split |
 | Double-tracked wide rhythm (same part, mild pan, same pitch) | Usually ambiguous (confident); best_effort may force emit |
 | Intermittent lead over continuous rhythm | Emit when margin OK |
-| Register-separated mono dual parts | May emit via `method=register` when gates pass |
+| Register-separated mono dual parts | High-versus-low cut stays withheld (`register_withheld`); no Lead/Rhythm files |
 | 4-stem model (no guitar) | skipped; no lead/rhythm |
 | Demucs guitar bleed | May lower confidence → skip emit (confident) or forced emit (best_effort) |
 

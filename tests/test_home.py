@@ -82,8 +82,12 @@ def test_home_refreshes_when_analysis_progress_changes_and_the_mixer_does_not():
 def test_analysis_line_formats_bpm_key_and_sections():
     summary = {"bpm": 92, "key": "G major", "section_count": 4}
     assert analysis_line(summary) == "BPM 92 · G major · 4 sections"
+    # Whole numbers, like a metronome; 120.5 rounds up, the same as the mixer's Math.round.
     assert analysis_line({"bpm": 120.5, "key": None, "section_count": 1}) == (
-        "BPM 120.5 · Key — · 1 section"
+        "BPM 121 · Key — · 1 section"
+    )
+    assert analysis_line({"bpm": 120.2, "key": None, "section_count": 1}) == (
+        "BPM 120 · Key — · 1 section"
     )
     assert analysis_line(None) == "Not analysed yet"
     assert analysis_line({"section_count": 0}) == "BPM — · Key — · No sections"
@@ -838,7 +842,8 @@ def test_home_files_toolbar_is_minimal():
     assert 'kind: "setlist"' in frontend
     assert '"Setlists"' in frontend
     assert 'dataset.focusid = "setlist-menu"' in frontend
-    assert "Pick a local file" in frontend
+    assert 'add.textContent = "Add a song"' in frontend
+    assert "Pick a local file" not in frontend
     assert 'dataset.focusid = "select-mode"' in frontend
     assert 'dataset.focusid = "add-file"' in frontend
     assert "Library filters" in frontend
@@ -903,3 +908,167 @@ def test_opening_from_home_right_after_launch_keeps_saved_tabs(tmp_path, monkeyp
     tabs = session[OPEN_MIX_TABS_KEY]
     assert tabs[:2] == [str(p) for p in saved]
     assert len(tabs) == 3 and is_new_draft_tab(tabs[2])
+
+
+def test_existing_duration_reads_songs_saved_before_the_summary_had_a_length(tmp_path: Path):
+    """Home's Duration column was blank for every song: the saved summary left the
+    length out, though analysis.json beside it has it."""
+    from ui.pages.home import existing_duration
+
+    path = tmp_path / "analysis.json"
+    save_analysis(path, _analysis_result())
+    summary = {"bpm": 100, "key": "C major", "section_count": 3}
+    row = {"analysis": summary, "artifacts": {"analysis": str(path)}}
+    assert existing_duration(row, summary) == "1:04"
+
+    path.write_text("{bad", encoding="utf-8")
+    assert existing_duration(row, summary) == ""
+    row["artifacts"]["analysis"] = str(tmp_path / "gone.json")
+    assert existing_duration(row, summary) == ""
+    assert existing_duration({"analysis": summary}, summary) == ""
+
+
+def test_saved_analysis_summary_includes_the_song_length():
+    from ui.isolate_jobs import _analysis_metadata
+
+    assert _analysis_metadata(_analysis_result())["duration_sec"] == 64.0
+
+
+def test_a_click_made_while_home_refreshes_still_counts_and_counts_once(monkeypatch):
+    """Home gave out a new nonce on every run, so a click from the previous paint was
+    dropped, and every row token changed, which unticked the songs in Select."""
+    import ui.pages.home as home
+
+    session: dict = {}
+    monkeypatch.setattr(home.st, "session_state", session)
+
+    nonce = home._session_nonce()
+    assert nonce
+    assert home._session_nonce() == nonce
+    rows = [{"run_dir": "/runs/a", "title": "A"}]
+    first = home.build_home_props(rows, nonce=home._session_nonce())
+    again = home.build_home_props(rows, nonce=home._session_nonce())
+    assert first["rows"][0]["token"] == again["rows"][0]["token"]
+
+    click = {"nonce": nonce, "type": "open_row", "id": "x", "click": "1"}
+    assert home._is_new_click(click)
+    # Streamlit returns the last value again on every later run.
+    assert not home._is_new_click(click)
+    assert home._is_new_click({**click, "click": "2"})
+    assert not home._is_new_click({**click, "click": "3", "nonce": "other"})
+    assert not home._is_new_click({"nonce": nonce, "type": "open_row", "id": "x"})
+    assert not home._is_new_click(None)
+
+
+def test_add_a_song_reuses_an_unused_new_tab(monkeypatch):
+    """Each press left another empty New tab, and they came back on every launch."""
+    from ui import isolate_state
+    from ui.pages import home
+
+    session: dict = {}
+    monkeypatch.setattr(home.st, "session_state", session)
+    monkeypatch.setattr(home, "_load_saved_tabs", lambda: None)
+    monkeypatch.setattr(home, "_go", lambda _page: None)
+    jobs: list[dict] = []
+    monkeypatch.setattr(home, "list_jobs", lambda **_kw: jobs)
+
+    home.open_new_separation()
+    first = session[isolate_state.SHELL_TAB_KEY]
+    isolate_state.open_home_shell(session)
+    home.open_new_separation()
+    assert session[isolate_state.SHELL_TAB_KEY] == first
+
+    # A tab with a song waiting in it is in use: leave it and open another.
+    session["isolate_pending_audio_path"] = "/tmp/song.wav"
+    home.open_new_separation()
+    second = session[isolate_state.SHELL_TAB_KEY]
+    assert second != first
+    assert "isolate_pending_audio_path" not in session
+    assert session[isolate_state.OPEN_MIX_TABS_KEY] == [first, second]
+    kept = session[isolate_state.DRAFT_SOURCES_KEY][first]
+    assert kept["isolate_pending_audio_path"] == "/tmp/song.wav"
+
+    # So is a tab whose song is being separated, though its form has been cleared.
+    jobs.append({"id": "j1", "status": "running", "origin_tab": second})
+    home.open_new_separation()
+    assert session[isolate_state.SHELL_TAB_KEY] not in (first, second)
+
+
+def test_a_finished_analysis_is_not_reported_as_an_error(monkeypatch):
+    """A missing optional lyrics package turned every success into a red alert."""
+    from ui.pages import home
+
+    session: dict = {}
+    monkeypatch.setattr(home.st, "session_state", session)
+    home._flash_analysis(True, "Analysis ready with warnings: faster-whisper is not installed")
+    assert session["home_flash"] == ("Analysis ready. Open Practice.", False)
+    home._flash_analysis(True, "Analysis ready with warnings: no chords detected")
+    assert session["home_flash"] == ("Analysis ready, but no chords were found.", False)
+    home._flash_analysis(False, "No guitar/instrumental stem to analyse.")
+    assert session["home_flash"] == ("No guitar/instrumental stem to analyse.", True)
+
+
+def test_every_song_is_listed_and_can_be_opened(tmp_path: Path, monkeypatch):
+    """Home stopped at 40 songs and Isolate at 10. Opening an older one opened another."""
+    from ui import common, isolate_jobs
+    from ui.pages import home
+    from ui.pages import isolate as page
+
+    monkeypatch.setattr(common, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(isolate_jobs, "DATA_DIR", tmp_path)
+    for n in range(60):
+        run = tmp_path / f"run{n:02d}"
+        run.mkdir()
+        wav = run / "vocals.wav"
+        wav.write_bytes(b"RIFF")
+        meta = {
+            "page": "isolate",
+            "owner": "me",
+            "title": f"Song {n}",
+            "created_at": float(n),
+            "artifacts": {"vocals": str(wav)},
+        }
+        (run / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    everything = {str(tmp_path / f"run{n:02d}") for n in range(60)}
+    assert {row["run_dir"] for row in home.library_rows("me")} == everything
+    assert {row["run_dir"] for row in page._library_rows_available("me")} == everything
+
+
+def test_a_status_change_never_restarts_the_run_that_carries_a_click(monkeypatch):
+    """Restarted before Home drew, the run lost its click: a song needed two."""
+    import ast
+    from unittest.mock import MagicMock
+
+    from ui import isolate_jobs
+
+    monkeypatch.setattr(
+        isolate_jobs, "read_background_analysis_status", lambda: {"state": "analysing", "title": "A"}
+    )
+    source = (Path(__file__).resolve().parents[1] / "ui" / "app.py").read_text(encoding="utf-8")
+    body = next(
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_analysis_status_body"
+    )
+    reruns: list[int] = []
+    state = {"_analysis_status_token": "|||", "_analysis_status_page_run": True}
+    st = MagicMock(session_state=state, rerun=lambda: reruns.append(1))
+    scope = {"st": st, "_streamlit_page_name": lambda: ""}
+    exec(compile(ast.Module([body], []), "app.py", "exec"), scope)
+
+    scope["_analysis_status_body"]()
+    assert reruns == []
+    state["_analysis_status_token"] = "|||"
+    scope["_analysis_status_body"]()
+    assert reruns == [1]
+
+
+def test_library_tempo_is_a_whole_number():
+    """Some songs showed "120.2" and others "120"."""
+    from ui.pages.home import existing_tempo
+
+    assert existing_tempo({"bpm": 120.2}) == "120"
+    assert existing_tempo({"bpm": 120.5}) == "121"
+    assert existing_tempo({"bpm": 92.0}) == "92"
+    assert existing_tempo({"bpm": 0}) == ""

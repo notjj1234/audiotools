@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import time
 import zipfile
 from pathlib import Path
 
@@ -153,13 +155,76 @@ async def _run_isolate_job_async(job_manager: JobManager, job_id: str) -> None:
         await job_manager.emit(job_id, "error", "Upload missing", JobStatus.failed)
         return
 
-    async def emit_progress(stage: str, message: str) -> None:
+    _STAGE_BOUNDS: dict[str, tuple[float, float]] = {
+        "ingest": (0.01, 0.05),
+        "separate": (0.05, 0.85 if not job.isolate_guitar_refine else 0.75),
+        "collect": (0.85 if not job.isolate_guitar_refine else 0.75, 0.88 if not job.isolate_guitar_refine else 0.78),
+        "guitar_refine": (0.78, 0.92),
+        "bass_bleed": (0.92, 0.95),
+        "guitar_split": (0.95, 0.98),
+        "presence": (0.98, 0.99),
+        "done": (1.0, 1.0),
+    }
+    progress_state = {"max_pct": 0.0, "last_emit": 0.0, "last_phase": ""}
+
+    async def emit_progress(
+        stage: str, message: str, *, percent: float | None = None
+    ) -> None:
         if job_manager.is_cancel_requested(job_id):
             raise asyncio.CancelledError("cancel requested")
-        await job_manager.emit(job_id, stage, message, JobStatus.running)
+        await job_manager.emit(
+            job_id, stage, message, JobStatus.running, percent=percent
+        )
 
     def sync_progress(stage: str, message: str) -> None:
-        future = asyncio.run_coroutine_threadsafe(emit_progress(stage, message), loop)
+        lo, _hi = _STAGE_BOUNDS.get(stage, (progress_state["max_pct"], progress_state["max_pct"]))
+        pct = max(progress_state["max_pct"], lo)
+        progress_state["max_pct"] = pct
+        progress_state["last_emit"] = time.monotonic()
+        future = asyncio.run_coroutine_threadsafe(
+            emit_progress(stage, message, percent=pct), loop
+        )
+        future.result(timeout=60)
+
+    def sync_stage_progress(
+        stage: str,
+        fraction: float,
+        units_done: int | None,
+        units_total: int | None,
+        phase: str,
+    ) -> None:
+        now = time.monotonic()
+        is_milestone = (
+            phase != progress_state["last_phase"]
+            or units_done == 1
+            or (units_done is not None and units_total is not None and units_done >= units_total)
+        )
+        if not is_milestone and (now - progress_state["last_emit"]) < 0.5:
+            return
+        progress_state["last_phase"] = phase
+        progress_state["last_emit"] = now
+        lo, hi = _STAGE_BOUNDS.get(stage, (0.05, 0.85))
+        frac = min(1.0, max(0.0, float(fraction)))
+        pct = max(progress_state["max_pct"], lo + (hi - lo) * frac)
+        progress_state["max_pct"] = pct
+        if units_done and units_total:
+            prefix = (
+                "pass 1 of 2 · "
+                if phase == "pass1"
+                else "pass 2 of 2 · "
+                if phase == "pass2"
+                else ""
+            )
+            msg = f"Working normally · {prefix}chunk {units_done} of {units_total}"
+        elif phase == "loading":
+            msg = "Loading separation model — larger songs take a moment to start"
+        elif phase == "saving":
+            msg = "Saving separated tracks…"
+        else:
+            msg = "Working normally"
+        future = asyncio.run_coroutine_threadsafe(
+            emit_progress(stage, msg, percent=pct), loop
+        )
         future.result(timeout=60)
 
     timeout = settings.job_timeout_for_quality(job.isolate_quality)
@@ -189,16 +254,22 @@ async def _run_isolate_job_async(job_manager: JobManager, job_id: str) -> None:
             sub_bass_debleed=job.sub_bass_debleed,
         )
 
+        def _run_sep():
+            sep_kwargs = {
+                "audio_path": upload_path,
+                "output_dir": output_dir,
+                "config": config,
+                "on_progress": sync_progress,
+            }
+            sig = inspect.signature(separate_stems)
+            if "on_stage_progress" in sig.parameters or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                sep_kwargs["on_stage_progress"] = sync_stage_progress
+            return separate_stems(**sep_kwargs)
+
         artifacts = await asyncio.wait_for(
-            loop.run_in_executor(
-                None,
-                lambda: separate_stems(
-                    audio_path=upload_path,
-                    output_dir=output_dir,
-                    config=config,
-                    on_progress=sync_progress,
-                ),
-            ),
+            loop.run_in_executor(None, _run_sep),
             timeout=timeout,
         )
 
@@ -212,6 +283,8 @@ async def _run_isolate_job_async(job_manager: JobManager, job_id: str) -> None:
         zip_path = output_dir / "stems.zip"
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for name, path in artifacts.items():
+                if name == "debug_telemetry_bundle":
+                    continue
                 p = Path(path)
                 arc = p.name if p.suffix else f"{name}.wav"
                 zf.write(p, arcname=arc)

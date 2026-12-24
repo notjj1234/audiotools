@@ -78,13 +78,16 @@ const ICONS = {
   more: "<path d='M2.2 6.7h2.6v2.6H2.2zm4.5 0h2.6v2.6H6.7zm4.5 0H13.8v2.6h-2.6z'/>",
   chevL: "<path d='M10.2 2.2 5 8l5.2 5.8h2.2L7.4 8l5-5.8z'/>",
   chevR: "<path d='M5.8 2.2 11 8l-5.2 5.8H3.6L8.6 8l-5-5.8z'/>",
+  chevUD: "<path fill='none' stroke='currentColor' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round' d='M5.2 6.2 8 3.4l2.8 2.8M5.2 9.8 8 12.6l2.8-2.8'/>",
+  check: "<path fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round' d='m3.2 8.4 3.1 3.1 6.5-6.7'/>",
 };
 
 let query = "";
 let sortOldest = false;
 let libraryFilter = "all";
 let activeSetlistId = "";
-let activeSetlistReady = false;
+let serverSetlistId = "";
+let clicks = 0;
 let menu: MenuState | null = null;
 let restoreFocus = "";
 let picked = new Set<string>();
@@ -199,38 +202,33 @@ function paintSignalMotif(art: HTMLSpanElement, token: string): void {
   if (!seed) return;
 
   const h = hashToken(seed);
-  const bandCount = 4 + (h % 3);
-  const tilt = ((h >> 3) % 7) - 3;
-  const washX = 20 + ((h >> 8) % 60);
-  const washY = 18 + ((h >> 14) % 55);
-  const washR = 42 + ((h >> 20) % 28);
-  const accentOp = (0.1 + ((h >> 6) % 5) * 0.012).toFixed(3);
-
-  const bands: string[] = [];
-  for (let i = 0; i < bandCount; i++) {
-    const bit = (h >>> (i * 4)) & 0xf;
-    const y = 28 + i * 18 + (bit % 5);
-    const x = 10 + ((bit * 3) % 18);
-    const w = 70 + ((bit * 7) % 50);
-    const op = (0.14 + (bit % 5) * 0.03).toFixed(3);
-    bands.push(
-      `<rect x="${x}" y="${y}" width="${w}" height="2" rx="1" fill="var(--home-line)" fill-opacity="${op}"/>`,
+  const barCount = 11;
+  const accentIdx = h % barCount;
+  const bars: string[] = [];
+  for (let i = 0; i < barCount; i++) {
+    const bit = (h >>> ((i * 3) % 24)) & 0xf;
+    const height = 14 + ((bit * 5) % 44);
+    const x = 31 + i * 8;
+    const y = Math.round(75 - height / 2);
+    const isAccent = i === accentIdx;
+    const fill = isAccent ? "var(--home-accent)" : "var(--home-text-meta)";
+    const op = isAccent ? "0.78" : (0.2 + (bit % 4) * 0.06).toFixed(2);
+    bars.push(
+      `<rect x="${x}" y="${y}" width="3.5" height="${height}" rx="1.75" fill="${fill}" fill-opacity="${op}"/>`,
     );
   }
 
   art.innerHTML =
     `<svg class="art-signal" viewBox="0 0 150 150" width="150" height="150" aria-hidden="true" focusable="false">` +
     `<defs>` +
-    `<radialGradient id="aw-${seed}" cx="${washX}%" cy="${washY}%" r="${washR}%">` +
-    `<stop offset="0%" stop-color="var(--home-wash)" stop-opacity="0.55"/>` +
-    `<stop offset="100%" stop-color="var(--home-art)" stop-opacity="0"/>` +
-    `</radialGradient>` +
+    `<linearGradient id="aw-${seed}" x1="0" y1="0" x2="1" y2="1">` +
+    `<stop offset="0%" stop-color="var(--home-card)" stop-opacity="0.72"/>` +
+    `<stop offset="100%" stop-color="var(--home-art)" stop-opacity="1"/>` +
+    `</linearGradient>` +
     `</defs>` +
     `<rect width="150" height="150" fill="var(--home-art)"/>` +
     `<rect width="150" height="150" fill="url(#aw-${seed})"/>` +
-    `<circle cx="${washX * 1.5}" cy="${washY * 1.5}" r="${22 + ((h >> 10) % 16)}" ` +
-    `fill="var(--home-accent)" fill-opacity="${accentOp}"/>` +
-    `<g transform="rotate(${tilt} 75 75)">${bands.join("")}</g>` +
+    `${bars.join("")}` +
     `</svg>`;
 }
 
@@ -264,7 +262,9 @@ function recentArt(token: string, artUrl?: string): HTMLSpanElement {
 
 function send(nonce: string, type: string, id: string): void {
   if (type === "delete_song" || type === "delete_songs") rememberScroll();
-  Streamlit.setComponentValue({ nonce, type, id });
+  // Unique per click: the app acts on each one once.
+  clicks += 1;
+  Streamlit.setComponentValue({ nonce, type, id, click: `${Date.now()}-${clicks}` });
 }
 
 function closeMenu(returnFocus: boolean): void {
@@ -319,6 +319,27 @@ function rail(
   requestAnimationFrame(sync);
 }
 
+function welcome(nonce: string): HTMLElement {
+  const box = el("div", "welcome");
+  const heading = el("h2");
+  heading.textContent = "Add your first song";
+  const text = el("p", "welcome-text");
+  text.textContent =
+    "Use a file on this computer or find one on YouTube. You get separate vocals, drums, bass and guitar to practice with.";
+  const start = el("button", "add-file");
+  start.type = "button";
+  start.dataset.focusid = "add-file";
+  start.textContent = "Add a song";
+  start.addEventListener("click", () => send(nonce, "open_card", "learn"));
+  box.append(heading, text, start);
+  return box;
+}
+
+/** Song name alone: every row said "YouTube · " first. */
+function songName(title: string): string {
+  return title.replace(/^(YouTube|File) · /, "");
+}
+
 function openMenu(state: MenuState): void {
   menu = state;
   restoreFocus = "";
@@ -333,9 +354,11 @@ function paint(props: Props): void {
   lastProps = props;
   const nonce = props.nonce || "";
   const setlists = props.setlists || [];
-  if (!activeSetlistReady) {
-    activeSetlistReady = true;
-    activeSetlistId = props.activeSetlist || "";
+  // Follow the app only when its choice changes (a new setlist), so a setlist
+  // picked here is not undone by the next redraw.
+  if ((props.activeSetlist || "") !== serverSetlistId) {
+    serverSetlistId = props.activeSetlist || "";
+    activeSetlistId = serverSetlistId;
   }
   if (activeSetlistId && !setlists.some((item) => item.id === activeSetlistId)) {
     activeSetlistId = "";
@@ -347,10 +370,15 @@ function paint(props: Props): void {
   const main = el("div", "home-main");
   home.append(main);
 
-  const recentsHeading = el("h2");
-  recentsHeading.textContent = "Recents";
-  main.append(recentsHeading);
+  // Nothing to search, filter or pick from yet: one way to start instead.
+  const firstRun =
+    !props.loading && !props.rows?.length && !props.trashed?.length && !setlists.length;
   const recents = props.recents || [];
+  if (recents.length || props.loading) {
+    const recentsHeading = el("h2");
+    recentsHeading.textContent = "Recents";
+    main.append(recentsHeading);
+  }
   rail(main, "recents", (scroller) => {
     recents.forEach((row) => {
       const button = el("button", "recent");
@@ -359,7 +387,8 @@ function paint(props: Props): void {
       button.dataset.focusid = `recent-${row.token}`;
       const art = recentArt(row.token || "", row.art || "");
       const title = el("span", "title");
-      title.textContent = row.title;
+      title.textContent = songName(row.title);
+      button.title = row.title;
       const meta = el("span", "meta");
       meta.textContent = row.age || "";
       button.append(art, title, meta);
@@ -386,7 +415,10 @@ function paint(props: Props): void {
   setlistTrigger.dataset.focusid = "setlist-menu";
   setlistTrigger.setAttribute("aria-haspopup", "menu");
   setlistTrigger.setAttribute("aria-label", "Setlists");
-  setlistTrigger.textContent = selected ? selected.name : "Setlists";
+  const setlistLabel = el("span", "setlist-label");
+  setlistLabel.textContent = selected ? selected.name : "Setlists";
+  setlistTrigger.append(setlistLabel);
+  setlistTrigger.appendChild(document.createRange().createContextualFragment(svg("chevUD", 12)));
   setlistTrigger.addEventListener("click", () => {
     const box = setlistTrigger.getBoundingClientRect();
     openMenu({
@@ -415,11 +447,11 @@ function paint(props: Props): void {
   const filters = el("div", "filters");
   filters.setAttribute("role", "group");
   filters.setAttribute("aria-label", "Library filters");
+  const segGroup = el("div", "seg-group");
   for (const item of [
     ["all", "all", "All"],
     ["practice", "practice", "Ready to practice"],
     ["analyse", "analyse", "Not analysed"],
-    ["deleted", "deleted", "Deleted"],
   ] as const) {
     const chip = el("button", "pill");
     chip.type = "button";
@@ -430,31 +462,44 @@ function paint(props: Props): void {
       libraryFilter = item[0];
       paint(lastProps);
     });
-    filters.append(chip);
+    segGroup.append(chip);
   }
-  const selectToggle = el("button", "pill");
+  filters.append(segGroup);
+  // Not filters: these change what the list is for, so they sit apart.
+  const modes = el("div", "modes");
+  const deletedToggle = el("button", "mode");
+  deletedToggle.type = "button";
+  deletedToggle.dataset.focusid = "filter-deleted";
+  deletedToggle.textContent = label(props, "deleted", "Deleted");
+  deletedToggle.setAttribute("aria-pressed", libraryFilter === "deleted" ? "true" : "false");
+  deletedToggle.addEventListener("click", () => {
+    libraryFilter = libraryFilter === "deleted" ? "all" : "deleted";
+    paint(lastProps);
+  });
+  const selectToggle = el("button", "mode");
   selectToggle.type = "button";
   selectToggle.dataset.focusid = "select-mode";
-  selectToggle.textContent = "Select";
+  selectToggle.textContent = selectMode ? "Done" : "Select";
   selectToggle.setAttribute("aria-pressed", selectMode ? "true" : "false");
-  selectToggle.setAttribute("aria-label", "Select mixes");
+  selectToggle.setAttribute("aria-label", selectMode ? "Done selecting" : "Select songs");
   selectToggle.addEventListener("click", () => {
     selectMode = !selectMode;
     if (!selectMode) picked.clear();
     store(SELECT_KEY, selectMode ? "1" : "0");
     paint(lastProps);
   });
-  filters.append(selectToggle);
+  modes.append(selectToggle, deletedToggle);
+  filters.append(modes);
   const add = el("button", "add-file");
   add.type = "button";
   add.dataset.focusid = "add-file";
-  add.textContent = "Pick a local file";
+  add.textContent = "Add a song";
   add.addEventListener("click", () => send(nonce, "open_card", "learn"));
   const tools = el("div", "files-tools");
   tools.append(search, add);
   top.append(filesHeading, setlistTrigger, tools);
   head.append(top, filters);
-  main.append(head);
+  if (!firstRun) main.append(head);
 
   if (props.flash && props.flash.message) {
     const alert = el("div", "alert");
@@ -484,17 +529,23 @@ function paint(props: Props): void {
       return `${row.title} ${row.subtitle}`.toLowerCase().includes(needle);
     });
     shown = sortOldest ? [...shown].reverse() : shown;
-    if (shown.length === 0 && active) {
+    if (firstRun) {
+      files.append(welcome(nonce));
+    } else if (shown.length === 0 && active) {
       const empty = el("p", "empty");
-      empty.textContent = needle ? "No songs match that search." : "No songs in this setlist.";
+      if (needle) empty.textContent = "No songs match that search.";
+      else if (active.tokens?.length) empty.textContent = "No songs in this setlist match that filter.";
+      else empty.textContent = "No songs in this setlist. Switch to All files, then use ⋯ on a song to add it.";
       files.append(empty);
     } else if (source.length === 0) {
       const empty = el("p", "empty");
-      empty.textContent = "No songs yet.";
+      empty.textContent = libraryFilter === "deleted" ? "No deleted songs." : "No songs yet.";
       files.append(empty);
     } else if (shown.length === 0) {
       const empty = el("p", "empty");
-      empty.textContent = "No songs match that search.";
+      if (needle) empty.textContent = "No songs match that search.";
+      else if (libraryFilter === "analyse") empty.textContent = "Every song is analysed.";
+      else empty.textContent = "No songs are ready to practice yet.";
       files.append(empty);
     } else {
       const picking = selectMode && libraryFilter !== "deleted";
@@ -503,7 +554,7 @@ function paint(props: Props): void {
       if (chosen.length > 0) {
         const bar = el("div", "select-bar");
         bar.setAttribute("role", "region");
-        bar.setAttribute("aria-label", "Selected mixes");
+        bar.setAttribute("aria-label", "Selected songs");
         const count = el("span");
         count.textContent = chosen.length === 1 ? "1 selected" : `${chosen.length} selected`;
         const remove = el("button", "pill");
@@ -512,7 +563,7 @@ function paint(props: Props): void {
         remove.textContent = "Delete selected";
         remove.addEventListener("click", () => {
           const ids = chosen.map((row) => row.token);
-          const noun = ids.length === 1 ? "mix" : "mixes";
+          const noun = ids.length === 1 ? "song" : "songs";
           if (
             !window.confirm(
               `Delete ${ids.length} ${noun}? You can recover them from Deleted.`,
@@ -596,7 +647,8 @@ function paint(props: Props): void {
         opener.type = "button";
         opener.dataset.focusid = `row-${row.token}`;
         const name = el("span", "name");
-        name.textContent = row.title;
+        name.textContent = songName(row.title);
+        opener.title = row.title;
         const sub = el("span", "sub");
         // Ready rows use the Duration and Tempo columns. The analysis line
         // stays off this row so a missing key is not shown as a placeholder.
@@ -609,7 +661,9 @@ function paint(props: Props): void {
           opener.append(progressBar(row));
         }
         opener.addEventListener("click", () => {
-          if (!isLocked(row)) send(nonce, "open_row", row.token);
+          // A deleted song has nothing to open until it is recovered.
+          if (libraryFilter === "deleted") kebab.click();
+          else if (!isLocked(row)) send(nonce, "open_row", row.token);
         });
         titleCell.append(opener);
         const created = el("td", "col-created");
@@ -717,6 +771,7 @@ function paint(props: Props): void {
                 ]),
           ];
     const items = allItems.filter((item) => {
+      if (menu?.kind === "row" && libraryFilter === "deleted") return item.type === "recover_song";
       if (item.type === "open_row" || item.type === "analyse" || item.type === "practice") {
         return !lockedMenu;
       }
@@ -727,9 +782,18 @@ function paint(props: Props): void {
       const button = el("button");
       button.type = "button";
       button.setAttribute("role", "menuitem");
-      button.textContent = item.label;
       if (menu?.kind === "setlist" && item.type === "select_setlist") {
-        button.setAttribute("aria-checked", item.id === activeSetlistId ? "true" : "false");
+        const checked = item.id === activeSetlistId;
+        button.setAttribute("aria-checked", checked ? "true" : "false");
+        const checkWrap = el("span", "menu-check");
+        if (checked) {
+          checkWrap.appendChild(document.createRange().createContextualFragment(svg("check", 12)));
+        }
+        const textSpan = el("span", "menu-label");
+        textSpan.textContent = item.label;
+        button.append(checkWrap, textSpan);
+      } else {
+        button.textContent = item.label;
       }
       button.addEventListener("click", () => {
         if (item.type === "select_setlist") {
@@ -804,6 +868,8 @@ window.addEventListener("mousedown", onPointer);
 
 function onRender(event: Event): void {
   const data = (event as CustomEvent<RenderData>).detail;
+  const vars = (data.args?.themeVars || {}) as Record<string, string>;
+  for (const [name, value] of Object.entries(vars)) document.documentElement.style.setProperty(name, value);
   paint((data.args || {}) as Props);
   Streamlit.setFrameHeight(window.innerHeight);
 }

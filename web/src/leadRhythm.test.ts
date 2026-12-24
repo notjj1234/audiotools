@@ -37,6 +37,15 @@ describe("splitNotice", () => {
     expect(n?.text).toContain("best guess");
   });
 
+  it("keeps a much quieter leftover as one Guitar track", () => {
+    const n = splitNotice({ outcome: "ambiguous", reason_code: "level_imbalance" });
+    expect(n?.split).toBe(false);
+    expect(n?.level).toBe("info");
+    expect(n?.text).toBe(
+      "One part was much quieter than the other while it was playing, so this stays one Guitar track.",
+    );
+  });
+
   it("keeps a withheld high-versus-low cut as one Guitar track", () => {
     const n = splitNotice({ outcome: "ambiguous", reason_code: "register_withheld" });
     expect(n?.split).toBe(false);
@@ -50,6 +59,26 @@ describe("splitNotice", () => {
     const page = readFileSync(resolve(process.cwd(), "src/pages/IsolatePage.tsx"), "utf-8");
     expect(page).toContain("stay one Guitar track");
     expect(page).toContain("high-versus-low cut");
+  });
+
+  it("keeps a guitar that contains the vocal as one track", () => {
+    const n = splitNotice({ outcome: "ambiguous", reason_code: "vocal_overlap" });
+    expect(n?.split).toBe(false);
+    expect(n?.text.toLowerCase()).toContain("vocal");
+    expect(n?.text).toContain("one Guitar track");
+  });
+
+  it("keeps same-range centered parts as one track", () => {
+    const n = splitNotice({ outcome: "ambiguous", reason_code: "same_register" });
+    expect(n?.split).toBe(false);
+    expect(n?.text).toContain("same range");
+    expect(n?.text).toContain("one Guitar track");
+  });
+
+  it("names a note-based split when an older result has no message", () => {
+    const n = splitNotice({ outcome: "lead_rhythm", method: "melody", reason_code: "split" });
+    expect(n?.split).toBe(true);
+    expect(n?.text).toContain("notes");
   });
 
   it("maps older results without a reason code", () => {

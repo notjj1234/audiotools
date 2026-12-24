@@ -8,6 +8,8 @@ the app interactive and is reported in place.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from ui.common import should_show_global_loading
 
 
@@ -72,3 +74,31 @@ def test_enqueue_does_not_request_nav_overlay() -> None:
         source.find("Make a tab PDF from this") : source.find("def _render_file_ready_banner")
     ]
     assert "_request_loading_overlay()" in carry
+
+
+def test_lite_pro_dim_waits_before_it_shows() -> None:
+    """The switch takes 0.25–0.4 s; input is blocked at once but the scrim only
+    fades in if the rerun runs long, so quick switches do not flash."""
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "ui" / "app.py").read_text(
+        encoding="utf-8"
+    )
+    overlay = source[source.find("_MODE_SWITCH_HTML = ") :]
+    overlay = overlay[: overlay.find('"""', overlay.find('"""') + 3)]
+    block = overlay[overlay.find("  .audiotools-mode-switch {") :]
+    block = block[: block.find("}")]
+    assert "animation-delay: 0.3s" in block
+    assert "both" in block
+    reduced = overlay[overlay.find("@media (prefers-reduced-motion: reduce)") :]
+    reduced = reduced[: reduced.find(".audiotools-gear")]
+    assert "animation: none" not in reduced
+    assert "steps(1) 0.3s both" in reduced
+
+
+def test_a_page_failure_is_explained_not_dumped():
+    source = (Path(__file__).resolve().parents[1] / "ui" / "app.py").read_text(encoding="utf-8")
+    guard = source[source.find("try:\n    pg.run()") :]
+    assert "except Exception:" in guard
+    assert "logger.exception(" in guard
+    assert "Something went wrong on this page." in guard
